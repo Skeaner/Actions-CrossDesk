@@ -1,0 +1,235 @@
+name: Build CrossDesk Windows x64 (AMD AMF H.265 Fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crossdesk_ref:
+        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "78ce34a86e75ede6ef60a5ab1ed3d552e1091433"
+      minirtc_ref:
+        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "19446f00578167c5ca64c88d5d0b66790d732dae"
+
+permissions:
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  XMAKE_GLOBALDIR: D:\xmake_global
+  AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
+  CROSSDESK_REF: ${{ inputs.crossdesk_ref || '78ce34a86e75ede6ef60a5ab1ed3d552e1091433' }}
+  MINIRTC_REF: ${{ inputs.minirtc_ref || '19446f00578167c5ca64c88d5d0b66790d732dae' }}
+  ARTIFACT_ZIP: CrossDesk-windows-x64-amf-fix.zip
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Release (AMF Fix)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+
+      - name: Cache Xmake dependencies
+        uses: actions/cache@v4
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: "${{ runner.os }}-xmake-deps-x64-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-x64-${{ env.CROSSDESK_REF }}-
+            ${{ runner.os }}-xmake-deps-x64-
+
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Verify toolchain basics
+        shell: pwsh
+        run: |
+          xmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checkout AMD AMF SDK headers
+        uses: actions/checkout@v4
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35 (matches upstream kunkundi/crossdesk)
+          path: amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+
+      - name: Clone upstream CrossDesk and checkout pinned MiniRTC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (Test-Path -LiteralPath "crossdesk") {
+            Remove-Item -LiteralPath "crossdesk" -Recurse -Force
+          }
+
+          git clone --no-checkout https://github.com/kunkundi/crossdesk.git crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git -C crossdesk fetch --depth 1 origin $env:CROSSDESK_REF
+          if ($LASTEXITCODE -ne 0) {
+            git -C crossdesk fetch origin $env:CROSSDESK_REF
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C crossdesk checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git -C crossdesk submodule sync --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C crossdesk submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $minirtcDir = "crossdesk\deps\submodules\minirtc"
+          if (!(Test-Path -LiteralPath $minirtcDir)) {
+            throw "Expected MiniRTC submodule directory not found: $minirtcDir"
+          }
+
+          git -C $minirtcDir remote set-url origin https://github.com/kunkundi/minirtc.git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $minirtcDir fetch --depth 1 origin $env:MINIRTC_REF
+          if ($LASTEXITCODE -ne 0) {
+            git -C $minirtcDir fetch origin $env:MINIRTC_REF
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C $minirtcDir checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $crossdeskHead = (git -C crossdesk rev-parse HEAD).Trim()
+          $minirtcHead = (git -C $minirtcDir rev-parse HEAD).Trim()
+          Write-Host "CrossDesk HEAD: $crossdeskHead"
+          Write-Host "MiniRTC   HEAD: $minirtcHead"
+
+      - name: Apply AMD AMF H.265 patches to MiniRTC
+        shell: pwsh
+        run: |
+          python scripts/patch_minirtc.py crossdesk/deps/submodules/minirtc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Resolve CrossDesk desktop version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $baseVersion = ""
+          if (Test-Path -LiteralPath "crossdesk\scripts\version.py") {
+            $baseVersion = (python crossdesk/scripts/version.py show desktop --field version).Trim()
+            if ($LASTEXITCODE -ne 0) { $baseVersion = "" }
+          }
+          if ([string]::IsNullOrWhiteSpace($baseVersion)) {
+            $baseVersion = "1.7.10"
+          }
+          $baseVersion = $baseVersion.TrimStart("v")
+          $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
+          $versionNum = "v$baseVersion-$buildDate"
+          echo "VERSION_NUM=$versionNum" >> $env:GITHUB_ENV
+          Write-Host "Resolved VERSION_NUM = $versionNum"
+
+      - name: Prepare CUDA 12.6.3 dependencies
+        working-directory: ${{ runner.temp }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath "cuda") {
+            Remove-Item -LiteralPath "cuda" -Recurse -Force
+          }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          try {
+            xmake g --theme=plain
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake require -vy '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+            if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+            $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+            if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) {
+              throw "Missing CUDA headers in $cudaPath"
+            }
+            echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+            Write-Host "Resolved CUDA_PATH = $cudaPath"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Configure and build CrossDesk (Windows x64 Release)
+        working-directory: crossdesk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Sanity check: ensure patched MiniRTC working tree has not been overwritten.
+          git -C deps/submodules/minirtc diff --quiet
+          if ($LASTEXITCODE -eq 0) {
+            throw "MiniRTC working tree is unexpectedly clean; patch was lost before build."
+          }
+
+          if (!(Test-Path -LiteralPath "$env:AMD_AMF_SDK_DIR\amf\public\include\components\VideoEncoderHEVC.h")) {
+            throw "AMD AMF SDK headers not found under $env:AMD_AMF_SDK_DIR"
+          }
+
+          xmake f -v -p windows -a x64 -m release `
+            --CROSSDESK_VERSION=$env:VERSION_NUM `
+            --CROSSDESK_PORTABLE=true `
+            --USE_CUDA=true `
+            "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR" `
+            -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release directory as ZIP
+        working-directory: crossdesk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $officialZip = "apps\desktop\scripts\windows\crossdesk-win-x64-portable-$env:VERSION_NUM.zip"
+          if (!(Test-Path -LiteralPath $officialZip -PathType Leaf)) {
+            throw "Expected official portable package not found: $officialZip"
+          }
+
+          $targetZip = Join-Path "${{ github.workspace }}" $env:ARTIFACT_ZIP
+          Copy-Item -LiteralPath $officialZip -Destination $targetZip -Force
+
+          $zipInfo = Get-Item -LiteralPath $targetZip
+          if ($zipInfo.Length -le 0) {
+            throw "Generated ZIP archive is empty: $targetZip"
+          }
+          Write-Host "Packaged artifact: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)"
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($targetZip)
+          try {
+            Write-Host "ZIP contents ($($archive.Entries.Count) entries):"
+            $archive.Entries | Select-Object -ExpandProperty FullName | Sort-Object | ForEach-Object {
+              Write-Host "  $_"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+      - name: Upload Windows x64 ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrossDesk-windows-x64-amf-fix
+          path: ${{ github.workspace }}/${{ env.ARTIFACT_ZIP }}
+          if-no-files-found: error
