@@ -236,5 +236,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CrossDesk-windows-x64-amf-fix
-          path: ${{ env.ARTIFACT_PATH }}
+          path: ${{ github.workspace }}\${{ env.ARTIFACT_ZIP }}
           if-no-files-found: error
