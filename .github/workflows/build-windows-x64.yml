@@ -28,7 +28,8 @@ env:
 jobs:
   build-windows-x64:
     name: Build Windows x64 Release (AMF Fix)
-    runs-on: windows-latest
+    # Match upstream kunkundi/crossdesk: windows-latest (MSVC 19.52+) breaks dav1d 1.4.3 with C7780
+    runs-on: windows-2022
 
     steps:
       - name: Checkout patch repository
@@ -38,10 +39,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: D:\xmake_global\.xmake\packages
-          key: "${{ runner.os }}-xmake-deps-x64-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
+          key: "${{ runner.os }}-xmake-deps-x64-win2022-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
           restore-keys: |
-            ${{ runner.os }}-xmake-deps-x64-${{ env.CROSSDESK_REF }}-
-            ${{ runner.os }}-xmake-deps-x64-
+            ${{ runner.os }}-xmake-deps-x64-win2022-${{ env.CROSSDESK_REF }}-
+            ${{ runner.os }}-xmake-deps-x64-win2022-
 
       - name: Setup Xmake
         uses: xmake-io/github-action-setup-xmake@v1
