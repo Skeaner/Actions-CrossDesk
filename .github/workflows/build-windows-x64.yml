@@ -19,8 +19,8 @@ permissions:
 
 env:
   XMAKE_MIN_VERSION: "3.1.1"
-  XMAKE_GLOBALDIR: D:\xmake_global
-  AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
+  XMAKE_GLOBALDIR: D:\\xmake_global
+  AMD_AMF_SDK_DIR: ${{ github.workspace }}\\amf-sdk
   CROSSDESK_REF: ${{ inputs.crossdesk_ref || '78ce34a86e75ede6ef60a5ab1ed3d552e1091433' }}
   MINIRTC_REF: ${{ inputs.minirtc_ref || '19446f00578167c5ca64c88d5d0b66790d732dae' }}
   ARTIFACT_ZIP: CrossDesk-windows-x64-amf-fix.zip
@@ -38,7 +38,7 @@ jobs:
       - name: Cache Xmake dependencies
         uses: actions/cache@v4
         with:
-          path: D:\xmake_global\.xmake\packages
+          path: D:\\xmake_global\\.xmake\\packages
           key: "${{ runner.os }}-xmake-deps-x64-win2022-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
           restore-keys: |
             ${{ runner.os }}-xmake-deps-x64-win2022-${{ env.CROSSDESK_REF }}-
@@ -218,8 +218,6 @@ jobs:
           if ($zipInfo.Length -le 0) {
             throw "Generated ZIP archive is empty: $targetZip"
           }
-          $artifactPath = $targetZip -replace '\\', '/'
-          echo "ARTIFACT_PATH=$artifactPath" >> $env:GITHUB_ENV
           Write-Host "Packaged artifact: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)"
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -237,5 +235,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CrossDesk-windows-x64-amf-fix
-          path: ${{ env.ARTIFACT_PATH }}
+          path: ${{ env.ARTIFACT_ZIP }}
           if-no-files-found: error
