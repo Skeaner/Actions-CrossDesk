@@ -13,9 +13,19 @@ on:
         required: false
         type: string
         default: "19446f00578167c5ca64c88d5d0b66790d732dae"
+      publish_release:
+        description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   XMAKE_MIN_VERSION: "3.1.1"
@@ -23,7 +33,9 @@ env:
   AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
   CROSSDESK_REF: ${{ inputs.crossdesk_ref || '78ce34a86e75ede6ef60a5ab1ed3d552e1091433' }}
   MINIRTC_REF: ${{ inputs.minirtc_ref || '19446f00578167c5ca64c88d5d0b66790d732dae' }}
-  ARTIFACT_ZIP: CrossDesk-windows-x64-amf-fix.zip
+  INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
+  PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
+  RELEASE_DIR: release-assets
 
 jobs:
   build-windows-x64:
@@ -55,6 +67,8 @@ jobs:
           xmake --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          makensis /VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Checkout AMD AMF SDK headers
@@ -108,6 +122,8 @@ jobs:
 
           $crossdeskHead = (git -C crossdesk rev-parse HEAD).Trim()
           $minirtcHead = (git -C $minirtcDir rev-parse HEAD).Trim()
+          echo "CROSSDESK_HEAD=$crossdeskHead" >> $env:GITHUB_ENV
+          echo "MINIRTC_HEAD=$minirtcHead" >> $env:GITHUB_ENV
           Write-Host "CrossDesk HEAD: $crossdeskHead"
           Write-Host "MiniRTC   HEAD: $minirtcHead"
 
@@ -117,8 +133,10 @@ jobs:
           python scripts/patch_minirtc.py crossdesk/deps/submodules/minirtc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Resolve CrossDesk desktop version
+      - name: Resolve CrossDesk version and Release tag
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
           $baseVersion = ""
@@ -132,8 +150,15 @@ jobs:
           $baseVersion = $baseVersion.TrimStart("v")
           $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
           $versionNum = "v$baseVersion-$buildDate"
+          $releaseTag = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            "$versionNum-amf-fix"
+          } else {
+            $env:INPUT_RELEASE_TAG.Trim()
+          }
           echo "VERSION_NUM=$versionNum" >> $env:GITHUB_ENV
+          echo "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
           Write-Host "Resolved VERSION_NUM = $versionNum"
+          Write-Host "Resolved RELEASE_TAG = $releaseTag"
 
       - name: Prepare CUDA 12.6.3 dependencies
         working-directory: ${{ runner.temp }}
@@ -167,7 +192,7 @@ jobs:
             Pop-Location
           }
 
-      - name: Configure and build CrossDesk (Windows x64 Release)
+      - name: Build and package Windows x64 Installer (.exe)
         working-directory: crossdesk
         shell: pwsh
         run: |
@@ -185,6 +210,42 @@ jobs:
 
           xmake f -v -p windows -a x64 -m release `
             --CROSSDESK_VERSION=$env:VERSION_NUM `
+            --CROSSDESK_PORTABLE=false `
+            --USE_CUDA=true `
+            "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR" `
+            -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $officialExe = "apps\desktop\scripts\windows\crossdesk-win-x64-$env:VERSION_NUM.exe"
+          if (!(Test-Path -LiteralPath $officialExe -PathType Leaf)) {
+            throw "Expected official installer not found: $officialExe"
+          }
+
+          $releaseDir = Join-Path "${{ github.workspace }}" $env:RELEASE_DIR
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          $targetExe = Join-Path $releaseDir $env:INSTALLER_EXE
+          Copy-Item -LiteralPath $officialExe -Destination $targetExe -Force
+
+          $exeInfo = Get-Item -LiteralPath $targetExe
+          if ($exeInfo.Length -le 0) {
+            throw "Generated installer is empty: $targetExe"
+          }
+          Write-Host "Packaged installer: $($exeInfo.FullName) ($([Math]::Round($exeInfo.Length / 1MB, 2)) MB)"
+
+      - name: Build and package Windows x64 Portable (.zip)
+        working-directory: crossdesk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          xmake f -v -p windows -a x64 -m release `
+            --CROSSDESK_VERSION=$env:VERSION_NUM `
             --CROSSDESK_PORTABLE=true `
             --USE_CUDA=true `
             "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR" `
@@ -194,12 +255,6 @@ jobs:
           xmake b -vy crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package release directory as ZIP
-        working-directory: crossdesk
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
           ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
           if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -208,14 +263,16 @@ jobs:
             throw "Expected official portable package not found: $officialZip"
           }
 
-          $targetZip = Join-Path "${{ github.workspace }}" $env:ARTIFACT_ZIP
+          $releaseDir = Join-Path "${{ github.workspace }}" $env:RELEASE_DIR
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          $targetZip = Join-Path $releaseDir $env:PORTABLE_ZIP
           Copy-Item -LiteralPath $officialZip -Destination $targetZip -Force
 
           $zipInfo = Get-Item -LiteralPath $targetZip
           if ($zipInfo.Length -le 0) {
-            throw "Generated ZIP archive is empty: $targetZip"
+            throw "Generated portable ZIP is empty: $targetZip"
           }
-          Write-Host "Packaged artifact: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)"
+          Write-Host "Packaged portable: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)"
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead($targetZip)
@@ -228,9 +285,76 @@ jobs:
             $archive.Dispose()
           }
 
-      - name: Upload Windows x64 ZIP artifact
+      - name: Generate SHA256 checksums and release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $releaseDir = Join-Path "${{ github.workspace }}" $env:RELEASE_DIR
+          $files = @(
+            (Join-Path $releaseDir $env:INSTALLER_EXE),
+            (Join-Path $releaseDir $env:PORTABLE_ZIP)
+          )
+
+          $checksumLines = @()
+          foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing release asset: $file"
+            }
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $file
+            $checksumLines += "$hash  $name"
+          }
+
+          $checksumPath = Join-Path $releaseDir "SHA256SUMS.txt"
+          Set-Content -LiteralPath $checksumPath -Value $checksumLines -Encoding utf8NoBOM
+          Write-Host "Generated SHA256SUMS.txt:"
+          $checksumLines | ForEach-Object { Write-Host "  $_" }
+
+          $crossdeskShort = $env:CROSSDESK_HEAD.Substring(0, [Math]::Min(12, $env:CROSSDESK_HEAD.Length))
+          $minirtcShort = $env:MINIRTC_HEAD.Substring(0, [Math]::Min(12, $env:MINIRTC_HEAD.Length))
+
+          $notes = @(
+            "## CrossDesk Windows x64 (AMD AMF H.265 Fix)",
+            "",
+            "### 产物说明",
+            "- ``$($env:INSTALLER_EXE)``：Windows x64 安装版（包含系统服务、开机自启无人值守支持、虚拟显示驱动与 VB-CABLE 驱动）",
+            "- ``$($env:PORTABLE_ZIP)``：Windows x64 免安装便携版（解压即用，配置保存在程序同级目录）",
+            "- ``SHA256SUMS.txt``：SHA-256 校验值文件",
+            "",
+            "### 上游源码基线",
+            "- **CrossDesk**：[``$crossdeskShort``](https://github.com/kunkundi/crossdesk/commit/$($env:CROSSDESK_HEAD)) (``$($env:VERSION_NUM)``)",
+            "- **MiniRTC**：[``$minirtcShort``](https://github.com/kunkundi/minirtc/commit/$($env:MINIRTC_HEAD))",
+            "- **AMD AMF SDK**：v1.4.35 (``ba07d1b3c7c7``)",
+            "",
+            "### 已应用的 MiniRTC 补丁",
+            "1. **阻止桌面静止 1 秒后回退 WMF**（``windows_capture_encoder.cpp``）：屏幕内容（``ScreenContent``）或原生 AMD AMF 模式下静止无新采集纹理时保持零拷贝 AMF 编码器。",
+            "2. **修复兜底 WMF ``AMDh265Encoder`` 画质与低码率锁死**（``wmf_video_encoder.cpp``）：将 ``ScreenContent`` 模式 ``QualityVsSpeed`` 从 ``0`` 提高至 ``60``；当编码器不支持动态修改码率/缓冲时为 ``initial_bps`` 设置 ``6 Mbps`` 保底下限。",
+            "3. **优化原生 AMD AMF HEVC 静态画质**（``amf_video_encoder.cpp``）：在 ``ScreenContent`` 模式下优先使用 ``LATENCY_CONSTRAINED_VBR``、同步动态 ``PEAK_BITRATE``、限制 ``MAX_QP_I=32`` / ``MAX_QP_P=34``，并关闭 ``VBAQ`` 与严格 ``ENFORCE_HRD``。",
+            "",
+            "### SHA-256 校验值",
+            '```text',
+            ($checksumLines -join "`n"),
+            '```'
+          )
+
+          $notesPath = Join-Path "${{ runner.temp }}" "release-notes.md"
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8NoBOM
+
+      - name: Upload Windows x64 build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: CrossDesk-windows-x64-amf-fix
-          path: ${{ env.ARTIFACT_ZIP }}
+          path: ${{ env.RELEASE_DIR }}/
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: CrossDesk Windows x64 (AMF Fix) ${{ env.VERSION_NUM }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: ${{ env.RELEASE_DIR }}/*
+          make_latest: true
