@@ -201,7 +201,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $officialZip = "apps\desktop\scripts\windows\crossdesk-win-x64-portable-$env:VERSION_NUM.zip"
           if (!(Test-Path -LiteralPath $officialZip -PathType Leaf)) {
@@ -232,5 +232,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CrossDesk-windows-x64-amf-fix
-          path: ${{ github.workspace }}/${{ env.ARTIFACT_ZIP }}
+          path: ${{ env.ARTIFACT_ZIP }}
           if-no-files-found: error
