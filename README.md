@@ -39,8 +39,8 @@
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `crossdesk_ref` | string | `78ce34a86e75ede6ef60a5ab1ed3d552e1091433` | 上游 `kunkundi/crossdesk` 的 commit SHA、Tag 或分支 |
-| `minirtc_ref` | string | `19446f00578167c5ca64c88d5d0b66790d732dae` | 上游 `kunkundi/minirtc` 的 commit SHA、Tag 或分支 |
+| `crossdesk_ref` | string | `9d5711e147307f017d15ecea99cb42a3d1d8b8ec` | 上游 `kunkundi/crossdesk` 的 commit SHA、Tag 或分支 |
+| `minirtc_ref` | string | `42714ba975bd7ae32c0d3996769f45a19f37150a` | 上游 `kunkundi/minirtc` 的 commit SHA、Tag 或分支 |
 | `publish_release` | boolean | `true` | 是否自动创建/更新 GitHub Release 并上传附件 |
 | `release_tag` | string | *(空)* | 自定义 Release Tag；留空时自动生成 `v<版本>-<日期>-amf-fix` |
 

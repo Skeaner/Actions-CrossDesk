@@ -66,10 +66,23 @@ def assert_contains(text: str, needles: list[str], *, path: Path, description: s
         )
 
 
+def detect_screen_content_enum(text: str, path: Path) -> str:
+    """Detect whether MiniRTC uses C-style or C++ scoped ScreenContent enum naming."""
+    if "MiniRtcVideoContentTypeScreenContent" in text:
+        return "MiniRtcVideoContentTypeScreenContent"
+    if "MiniRtcVideoContentType::ScreenContent" in text:
+        return "MiniRtcVideoContentType::ScreenContent"
+    raise PatchError(
+        f"[{path}] Could not detect ScreenContent enum identifier "
+        "(expected MiniRtcVideoContentTypeScreenContent or MiniRtcVideoContentType::ScreenContent)."
+    )
+
+
 def patch_windows_capture_encoder(src_dir: Path) -> Path:
     """Patch 1: Prevent 1s static-desktop fallback from AMD AMF to WMF."""
     path = src_dir / "media/video/encode/wmf/windows_capture_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
+    screen_content_enum = detect_screen_content_enum(text, path)
 
     pattern = (
         r"(?P<indent>[ \t]*)if \(using_capture_adapter_ &&\n"
@@ -93,7 +106,7 @@ def patch_windows_capture_encoder(src_dir: Path) -> Path:
         f"{indent}// Keep zero-copy AMD AMF / ScreenContent capture-adapter encoders active\n"
         f"{indent}// during static desktop periods instead of falling back to WMF after 1s.\n"
         f"{indent}if (using_capture_adapter_ && !using_amf_ &&\n"
-        f"{indent}    config_.video_content_type != MiniRtcVideoContentType::ScreenContent &&\n"
+        f"{indent}    config_.video_content_type != {screen_content_enum} &&\n"
         f"{indent}    Clock::now() - last_texture_ >= std::chrono::seconds(1)) {{\n"
         f'{indent}  LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {{}} encoder",\n'
         f"{indent}           VideoCodecMime(codec_));\n"
@@ -113,13 +126,13 @@ def patch_windows_capture_encoder(src_dir: Path) -> Path:
         updated,
         [
             "using_capture_adapter_ && !using_amf_",
-            "config_.video_content_type != MiniRtcVideoContentType::ScreenContent",
+            f"config_.video_content_type != {screen_content_enum}",
         ],
         path=path,
         description="windows_capture_encoder fallback guard",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path}")
+    print(f"[OK] Patched {path} (enum={screen_content_enum})")
     return path
 
 
@@ -130,20 +143,23 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
 
     # 2a: Raise CODECAPI_AVEncCommonQualityVsSpeed to 60 in ScreenContent mode
     #     and guard applied_tuning before dereferencing.
+    #     Preserve the upstream Quick Sync switch block verbatim so both scoped
+    #     (MiniRtcVideoDegradationPreference::*) and C-style
+    #     (MiniRtcVideoDegradationPreference*) enum names are supported.
     qvs_pattern = (
         r"(?P<indent>[ \t]*)ULONG quality_vs_speed = 0;\n"
-        r"[ \t]*if \(applied_tuning && quick_sync_desktop_\) \{\n"
+        r"(?P<qsv_block>[ \t]*if \(applied_tuning && quick_sync_desktop_\) \{\n"
         r"[ \t]*switch \(config_\.video_degradation_preference\) \{\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference::MaintainResolution:\n"
+        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?MaintainResolution:\n"
         r"[ \t]*quality_vs_speed = 100;\n"
         r"[ \t]*break;\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference::Balanced:\n"
+        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?Balanced:\n"
         r"[ \t]*quality_vs_speed = codec_ == VideoCodecType::H265 \? 75 : 50;\n"
         r"[ \t]*break;\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference::MaintainFrameRate:\n"
+        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?MaintainFrameRate:\n"
         r"[ \t]*break;\n"
         r"[ \t]*\}\n"
-        r"[ \t]*\}\n"
+        r"[ \t]*\})\n"
         r"[ \t]*const auto set_quality_vs_speed = \[&\] \{\n"
         r"[ \t]*const HRESULT result = SetUint\(api_\.Get\(\), CODECAPI_AVEncCommonQualityVsSpeed,\n"
         r"[ \t]*quality_vs_speed\);\n"
@@ -157,20 +173,10 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
             f"[{path}] Could not locate CODECAPI_AVEncCommonQualityVsSpeed configuration block."
         )
     indent = qvs_match.group("indent")
+    qsv_block = qvs_match.group("qsv_block")
     qvs_replacement = (
         f"{indent}ULONG quality_vs_speed = 0;\n"
-        f"{indent}if (applied_tuning && quick_sync_desktop_) {{\n"
-        f"{indent}  switch (config_.video_degradation_preference) {{\n"
-        f"{indent}    case MiniRtcVideoDegradationPreference::MaintainResolution:\n"
-        f"{indent}      quality_vs_speed = 100;\n"
-        f"{indent}      break;\n"
-        f"{indent}    case MiniRtcVideoDegradationPreference::Balanced:\n"
-        f"{indent}      quality_vs_speed = codec_ == VideoCodecType::H265 ? 75 : 50;\n"
-        f"{indent}      break;\n"
-        f"{indent}    case MiniRtcVideoDegradationPreference::MaintainFrameRate:\n"
-        f"{indent}      break;\n"
-        f"{indent}  }}\n"
-        f"{indent}}} else if (applied_tuning && screen_content) {{\n"
+        f"{qsv_block} else if (applied_tuning && screen_content) {{\n"
         f"{indent}  // Avoid speed=0 ultra-fast quantization on fallback WMF ScreenContent encoders (e.g. AMDh265Encoder).\n"
         f"{indent}  quality_vs_speed = 60;\n"
         f"{indent}}}\n"
@@ -264,6 +270,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
     """Patch 3: Optimize native AMD AMF HEVC ScreenContent static image quality."""
     path = src_dir / "media/video/encode/amf/amf_video_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
+    screen_content_enum = detect_screen_content_enum(text, path)
 
     # 3a: Keep AMF HEVC peak bitrate synchronized with target bitrate under LATENCY_CONSTRAINED_VBR.
     set_bitrate_pattern = (
@@ -291,7 +298,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{sb_indent}  if (!component_) return -1;\n"
         f"{sb_indent}  const bool hevc_screen_content =\n"
         f"{sb_indent}      codec_ == VideoCodecType::H265 &&\n"
-        f"{sb_indent}      config_.video_content_type == MiniRtcVideoContentType::ScreenContent;\n"
+        f"{sb_indent}      config_.video_content_type == {screen_content_enum};\n"
         f"{sb_indent}  const int peak_bitrate = EncoderPeakBitrate(bitrate, config_.max_bitrate);\n"
         f"{sb_indent}  if (hevc_screen_content && bitrate > config_.init_bitrate) {{\n"
         f"{sb_indent}    component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
@@ -323,7 +330,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         r"[ \t]*!SetProperty\(component, properties_\.frame_size, AMFConstructSize\(width, height\)\) \|\|\n"
         r"[ \t]*!SetProperty\(component, properties_\.gop, amf_int64\(gop\)\)\)\n"
         r"[ \t]*return false;\n"
-        r"[ \t]*if \(config_\.video_content_type == MiniRtcVideoContentType::ScreenContent\)\n"
+        r"[ \t]*if \(config_\.video_content_type == " + re.escape(screen_content_enum) + r"\)\n"
         r"[ \t]*SetProperty\(component, properties_\.filler_data, false\);"
     )
     cfg_match = re.search(configure_pattern, updated)
@@ -335,7 +342,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
     configure_replacement = (
         f"{indent}const bool hevc_screen_content =\n"
         f"{indent}    codec_ == VideoCodecType::H265 &&\n"
-        f"{indent}    config_.video_content_type == MiniRtcVideoContentType::ScreenContent;\n"
+        f"{indent}    config_.video_content_type == {screen_content_enum};\n"
         f"{indent}bool rate_control_ok = false;\n"
         f"{indent}if (hevc_screen_content) {{\n"
         f"{indent}  rate_control_ok = SetProperty(\n"
@@ -354,7 +361,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{indent}    !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||\n"
         f"{indent}    !SetProperty(component, properties_.gop, amf_int64(gop)))\n"
         f"{indent}  return false;\n"
-        f"{indent}if (config_.video_content_type == MiniRtcVideoContentType::ScreenContent)\n"
+        f"{indent}if (config_.video_content_type == {screen_content_enum})\n"
         f"{indent}  SetProperty(component, properties_.filler_data, false);\n"
         f"{indent}if (hevc_screen_content) {{\n"
         f"{indent}  // Prevent static screen blurriness by capping HEVC QP and disabling VBAQ/strict HRD.\n"
@@ -377,6 +384,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
     assert_contains(
         updated,
         [
+            f"config_.video_content_type == {screen_content_enum}",
             "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
             "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
             "AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, amf_int64(32)",
@@ -388,7 +396,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         description="amf_video_encoder HEVC ScreenContent tuning",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path}")
+    print(f"[OK] Patched {path} (enum={screen_content_enum})")
     return path
 
 

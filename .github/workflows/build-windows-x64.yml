@@ -7,12 +7,12 @@ on:
         description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
         required: false
         type: string
-        default: "78ce34a86e75ede6ef60a5ab1ed3d552e1091433"
+        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
       minirtc_ref:
         description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
         required: false
         type: string
-        default: "19446f00578167c5ca64c88d5d0b66790d732dae"
+        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
       publish_release:
         description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
         required: false
@@ -31,8 +31,8 @@ env:
   XMAKE_MIN_VERSION: "3.1.1"
   XMAKE_GLOBALDIR: D:\xmake_global
   AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
-  CROSSDESK_REF: ${{ inputs.crossdesk_ref || '78ce34a86e75ede6ef60a5ab1ed3d552e1091433' }}
-  MINIRTC_REF: ${{ inputs.minirtc_ref || '19446f00578167c5ca64c88d5d0b66790d732dae' }}
+  CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
+  MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
   INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
   PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
   RELEASE_DIR: release-assets
@@ -145,7 +145,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $baseVersion = "" }
           }
           if ([string]::IsNullOrWhiteSpace($baseVersion)) {
-            $baseVersion = "1.7.10"
+            $baseVersion = "1.7.11"
           }
           $baseVersion = $baseVersion.TrimStart("v")
           $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
