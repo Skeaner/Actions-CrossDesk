@@ -21,17 +21,20 @@
 
 ## 补丁说明（`scripts/patch_minirtc.py`）
 
-构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 3 个文件执行精确锚点替换并打印 `git diff`（若任意锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
+构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 5 个核心位置执行精确锚点替换并打印 `git diff`（同时兼容新旧 MiniRTC 枚举命名与文件路径；若任意锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
 
 1. **阻止桌面静止 1 秒后回退到 WMF 编码器**（`media/video/encode/wmf/windows_capture_encoder.cpp`）
    - 在 `ScreenContent` 或原生 AMD AMF 模式下跳过 1 秒无新 D3D11 NV12 采集纹理触发的 `RestoreDefault` 回退，保持零拷贝 `AMD AMF (H.265)` 编码器持续工作。
 2. **修复兜底 WMF `AMDh265Encoder` 画质与低码率锁死**（`media/video/encode/wmf/wmf_video_encoder.cpp`）
    - 在 `ScreenContent` 模式下将 `CODECAPI_AVEncCommonQualityVsSpeed` 从默认 `0` 提升到 `60`（并保留 Intel Quick Sync 既有策略及空指针防护）。
    - 当检测到 MFT 不支持动态修改码率或缓冲（`IsModifiable != S_OK` / `writes_enabled=false` / `dynamic_capability` 不可用）时，为初始目标码率 `initial_bps` 设置 `6 Mbps` 保底下限（受 `max_bitrate` 约束），避免被锁死在 500~850 kbps。
-3. **优化原生 AMD AMF HEVC 静态画质参数**（`media/video/encode/amf/amf_video_encoder.cpp`）
-   - 在 `H.265 + ScreenContent` 模式下优先使用 `AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR），并在 `SetTargetBitrate` 中同步动态更新 `AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE`。
-   - 显式限制 `AMF_VIDEO_ENCODER_HEVC_MAX_QP_I = 32`、`AMF_VIDEO_ENCODER_HEVC_MAX_QP_P = 34`。
+3. **优化原生 AMD AMF HEVC 静态画质与峰值控制**（`media/video/encode/amf/amf_video_encoder.cpp`）
+   - 在 `H.265 + ScreenContent` 模式下优先使用 `AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR），并将 `AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE` 动态峰值超调从 `1.5x` 收紧至 `1.2x`。
+   - 按「画面偏好」动态设置最大 QP：画质优先 `MAX_QP_I=32 / MAX_QP_P=34`、均衡 `34 / 38`、流畅优先 `36 / 42`。
    - 关闭 `AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ` 与严格 `AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD`。
+4. **下调高分辨率码率上限 & 锁定原生分辨率**（`media/resolution_adapter/video_bitrate.cpp` 或旧版 `api/screen_bitrate.h` + `media/resolution_adapter/resolution_adapter.cpp`）
+   - 将 60fps 桌面基准码率上限从原版 `720p=10M / 1080p=20M / 2K=40M / 4K=64M` 调整为 **`720p=6M / 1080p=12M / 2K=24M / 4K=48M`**（推荐值 `4.8M / 9.6M / 19.2M / 38.4M`）。
+   - 彻底取消「画面质量（高/中/低）」与「画面偏好（画质优先/均衡/流畅优先）」对桌面分辨率的自动缩放（含冷启动 720p 降分辨率），始终保持被控端原生分辨率，改为按倍率调节目标与上限码率。
 
 ---
 
@@ -73,22 +76,29 @@
 
 ---
 
-## 高分辨率（2K / 4K）码率偏高说明与调整建议
+## 客户端「画面质量 / 画面偏好」码率控制对照表（全程不降分辨率）
 
-当前方案为了保证 AMD AMF H.265 静态桌面清晰度，在 2K/4K 高分辨率下码率可能会明显偏高，主要原因有三点：
+本构建已将 CrossDesk 客户端原有的「画面质量」与「画面偏好」改造为**原生分辨率下的码率 + QP + 帧率控制**，切换设置时不会缩小 2K/4K 分辨率：
 
-1. **上游高分辨率预设码率较高**（`minirtc/src/api/screen_bitrate.h`）：
-   - `1080p @ 60fps`：推荐 `17 Mbps` / 上限 `20 Mbps`
-   - `2K (2560x1440) @ 60fps`：推荐 `34 Mbps` / 上限 `40 Mbps`
-   - `4K (3840x2160) @ 60fps`：推荐 `50 Mbps` / 上限 `64 Mbps`
-2. **AMF 补丁中 `MAX_QP_I=32 / MAX_QP_P=34` + `ENFORCE_HRD=false`**：在 `LATENCY_CONSTRAINED_VBR` 下关闭 HRD 后，QP 上限优先于目标码率，高分辨率动态滚动时会为压低 P 帧 QP 而冲高码率。
-3. **峰值码率超调**：`EncoderPeakBitrate()` 允许峰值码率达到目标码率的 `1.5x`。
+- **画面质量倍率**：高 = `1.00x`、中 = `0.60x`、低 = `0.35x`
+- **画面偏好倍率与策略**：
+  - 画质优先 = `1.00x`（AMF `MAX_QP 32/34`，弱网降帧保清晰）
+  - 均衡 = `0.75x`（AMF `MAX_QP 34/38`，最低保 30fps）
+  - 流畅优先 = `0.55x`（AMF `MAX_QP 36/42`，死保目标帧率）
 
-若后续希望在带宽受限环境下降低高分辨率码率，可按需采取以下方式：
-- **不改代码直接调节**：在 CrossDesk 客户端中适当降低目标帧率（如 `60fps → 30fps`，码率大致减半），或将画面质量从「高（最高 4K）」调为「中（最高 1080p）」。
-- **微调补丁后重新编译**：编辑 `scripts/patch_minirtc.py` 中 `patch_amf_video_encoder` 的参数：
-  - 适当放宽动态帧 QP 上限（例如保持 `AMF_VIDEO_ENCODER_HEVC_MAX_QP_I = 34`，将 `AMF_VIDEO_ENCODER_HEVC_MAX_QP_P` 提高到 `38~40`），可在保证静态文字清晰的同时明显降低动态码率；
-  - 若需要硬性控码，可将 `AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD` 设为 `true`，或在 `Configure` / `SetTargetBitrate` 中对 `bitrate` 和 `peak_bitrate` 设置自定义上限（例如 `16000000` bps）。
+在 `60fps` 下各组合对应的码率上限如下（调为 `30fps` 时自动减半）：
+
+| 画面质量 × 画面偏好 | 720p 上限 | 1080p 上限 | 2K 上限 | 4K 上限 |
+| :--- | :---: | :---: | :---: | :---: |
+| **高 + 画质优先** (`1.00x`) | `6.0 Mbps` | `12.0 Mbps` | `24.0 Mbps` | `48.0 Mbps` |
+| **高 + 均衡** (`0.75x`) | `4.5 Mbps` | `9.0 Mbps` | `18.0 Mbps` | `36.0 Mbps` |
+| **高 + 流畅优先** (`0.55x`) | `3.3 Mbps` | `6.6 Mbps` | `13.2 Mbps` | `26.4 Mbps` |
+| **中 + 画质优先** (`0.60x`) | `3.6 Mbps` | `7.2 Mbps` | `14.4 Mbps` | `28.8 Mbps` |
+| **中 + 均衡** (`0.45x`) | `2.7 Mbps` | `5.4 Mbps` | `10.8 Mbps` | `21.6 Mbps` |
+| **中 + 流畅优先** (`0.33x`) | `2.0 Mbps` | `4.0 Mbps` | `7.9 Mbps` | `15.8 Mbps` |
+| **低 + 画质优先** (`0.35x`) | `2.1 Mbps` | `4.2 Mbps` | `8.4 Mbps` | `16.8 Mbps` |
+| **低 + 均衡** (`0.26x`) | `1.6 Mbps` | `3.2 Mbps` | `6.3 Mbps` | `12.6 Mbps` |
+| **低 + 流畅优先** (`0.19x`) | `1.2 Mbps` | `2.3 Mbps` | `4.6 Mbps` | `9.2 Mbps` |
 
 ---
 
