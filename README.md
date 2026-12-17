@@ -1,6 +1,6 @@
-# Actions-CrossDesk (Windows x64 AMD AMF H.265 Fix)
+# Actions-CrossDesk (Windows x64 & macOS arm64 Auto Build)
 
-本仓库提供一套无需 Fork 上游项目的 GitHub Actions 自动化构建方案：自动拉取上游 [kunkundi/crossdesk](https://github.com/kunkundi/crossdesk) 及其子模块 [kunkundi/minirtc](https://github.com/kunkundi/minirtc) 指定基线源码，应用针对 **AMD AMF H.265 静态画面模糊 / WMF 回退低码率锁死** 的补丁，按照官方 Windows x64 Release 配置完成编译，同时生成 **安装版（`.exe`）** 和 **免安装便携版（`.zip`）**，并自动发布到 GitHub Releases 与 Actions Artifacts。
+本仓库提供一套无需 Fork 上游项目的 GitHub Actions 自动化构建方案：自动拉取上游 [kunkundi/crossdesk](https://github.com/kunkundi/crossdesk) 及其子模块 [kunkundi/minirtc](https://github.com/kunkundi/minirtc) 指定基线源码，应用针对 **AMD AMF H.265 静态画面模糊 / WMF 回退低码率锁死** 与 **高分辨率码率优化（不降原生分辨率）** 的补丁，按照官方配置同时构建 **Windows x64（安装版 `.exe` + 便携版 `.zip`）** 与 **macOS Apple Silicon `arm64`（安装包 `.pkg`）**，并自动发布到 GitHub Releases 与 Actions Artifacts。
 
 ---
 
@@ -10,7 +10,8 @@
 .
 ├── .github/workflows/
 │   ├── build-windows-x64.yml         # Windows x64 自动构建、双包打包与 Release 发布（支持手动 & workflow_call）
-│   └── watch-upstream-release.yml    # 每 6 小时自动检测上游新 Release 并触发构建（同时支持手动执行）
+│   ├── build-macos-arm64.yml         # macOS Apple Silicon (arm64) .pkg 构建与发布（支持手动 & workflow_call）
+│   └── watch-upstream-release.yml    # 每 6 小时自动检测上游新 Release，并行构建双平台并统一发布
 ├── scripts/
 │   ├── check_upstream_release.py     # 上游 CrossDesk Release 筛选、去重与 MiniRTC 最新 commit 解析脚本
 │   └── patch_minirtc.py              # MiniRTC C++ 源码自动补丁与锚点校验脚本
@@ -46,11 +47,11 @@
 
 - 自动查询上游 `kunkundi/crossdesk` 正式桌面端 Release（自动过滤 `draft`、`prerelease`、滚动 `latest` 标签及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`）；
 - 以本仓库是否存在 `<上游ReleaseTag>-amf-fix`（例如 `v1.7.11-20261215-amf-fix`）作为无状态去重依据：已发布时仅跑 5 秒轻量检测即跳过，不消耗 Windows 构建配额；
-- 检测到新版本（或手动勾选 `force_build: true`）时，自动解析该上游 Release 对应的 **CrossDesk commit SHA** 以及 `kunkundi/minirtc` 默认分支的 **最新 commit SHA**，并通过 `workflow_call` 调用 `build-windows-x64.yml` 完成双包构建与 GitHub Release 发布（无需额外配置 PAT）。
+- 检测到新版本（或手动勾选 `force_build: true`）时，自动解析该上游 Release 对应的 **CrossDesk commit SHA** 以及 `kunkundi/minirtc` 默认分支的 **最新 commit SHA**，并行调用 `build-windows-x64.yml` 与 `build-macos-arm64.yml` 完成双平台构建，最后由 `publish-release` 统一汇总所有产物与 `SHA256SUMS.txt` 发布到同一个 GitHub Release（无需额外配置 PAT）。
 
-### 2. 手动触发自定义构建
+### 2. 手动触发单平台构建
 
-在 GitHub 仓库页面进入 **Actions → Build CrossDesk Windows x64 (AMD AMF H.265 Fix) → Run workflow**，可按需填写以下输入参数：
+在 GitHub 仓库页面进入 **Actions → Build CrossDesk Windows x64** 或 **Build CrossDesk macOS arm64 → Run workflow**，可按需填写以下输入参数：
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -67,12 +68,21 @@
 
 - **`CrossDesk-windows-x64-amf-fix-setup.exe`**：Windows x64 安装版（包含系统服务、开机自启无人值守支持、Amyuni 虚拟显示驱动与 VB-CABLE 虚拟声卡驱动）。
 - **`CrossDesk-windows-x64-amf-fix-portable.zip`**：Windows x64 免安装便携版（解压即用，配置和数据保存在程序同级目录）。
-- **`SHA256SUMS.txt`**：上述两个文件的 SHA-256 校验值。
+- **`CrossDesk-macos-arm64-amf-fix.pkg`**：macOS Apple Silicon (`arm64`, macOS 14+) 安装包（内置虚拟麦克风驱动，采用 ad-hoc 签名未公证）。
+- **`SHA256SUMS.txt`**：上述全部文件的 SHA-256 校验值。
+
+> **macOS 安装提示（无 Apple Developer ID 证书公证）**：
+> - 下载 `.pkg` 后若双击被 Gatekeeper 拦截，可右键点击 `.pkg` →「打开」，或在终端执行：
+>   ```bash
+>   sudo installer -pkg CrossDesk-macos-arm64-amf-fix.pkg -target /
+>   sudo xattr -rd com.apple.quarantine /Applications/CrossDesk.app
+>   ```
+> - 由于 ad-hoc 签名每次重新编译的签名哈希不同，升级版本后如“屏幕录制”或“辅助功能”权限失效，请在「系统设置 → 隐私与安全性」中删掉旧条目并重新授权。
 
 ### 4. 构建环境说明
 
-- Runner 与上游官方 Windows 构建一致，固定为 `windows-2022`（VS 2022 / MSVC 19.4x），避免 `windows-latest`（MSVC 19.52+）编译 `dav1d 1.4.3` 时触发 `C7780` 预处理器错误。
-- 工具链与依赖与官方 `kunkundi/crossdesk` 保持一致：`xmake 3.1.1`、AMD AMF SDK `v1.4.35`（`--AMD_AMF_SDK_DIR`）、CUDA `12.6.3`（`--USE_CUDA=true`）以及官方 `pkg.ps1` / NSIS 打包脚本。
+- **Windows x64**：固定使用 `windows-2022`（VS 2022 / MSVC 19.4x，避免 `windows-latest` 的 MSVC 19.52+ 编译 `dav1d 1.4.3` 触发 `C7780`），搭配 `xmake 3.1.1`、AMD AMF SDK `v1.4.35`（`--AMD_AMF_SDK_DIR`）、CUDA `12.6.3`（`--USE_CUDA=true`）及官方 `pkg.ps1` / NSIS 打包脚本。
+- **macOS arm64**：与上游官方保持一致，使用 `macos-26`、`MACOSX_DEPLOYMENT_TARGET=14.0`、`xmake 3.1.1`、`--USE_CUDA=false` 及官方 `pkg_arm64.sh` + `verify_app.sh` 校验流程。
 
 ---
 

@@ -1,0 +1,295 @@
+name: Build CrossDesk macOS arm64 (Bitrate & Native-Res Fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crossdesk_ref:
+        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+      minirtc_ref:
+        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+      publish_release:
+        description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      crossdesk_ref:
+        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+      minirtc_ref:
+        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+      publish_release:
+        description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        required: false
+        type: string
+        default: ""
+      upstream_tag:
+        description: "Upstream CrossDesk Release tag that triggered this build"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS arm64 Release (.pkg)
+    runs-on: macos-26
+    env:
+      XMAKE_MIN_VERSION: "3.1.1"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
+      MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
+      UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+      MACOS_PKG: CrossDesk-macos-arm64-amf-fix.pkg
+      RELEASE_DIR: release-assets
+
+    steps:
+      - name: Select Xcode and detect macOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "MACOS_SDK_VERSION=${SDK_VERSION}" >> "$GITHUB_ENV"
+          echo "Using macOS SDK: ${SDK_VERSION}"
+
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+
+      - name: Cache Xmake dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: "${{ runner.os }}-xmake-deps-arm64-macos26-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-arm64-macos26-${{ env.CROSSDESK_REF }}-
+            ${{ runner.os }}-xmake-deps-arm64-macos26-
+
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Verify toolchain basics
+        shell: bash
+        run: |
+          set -euo pipefail
+          xmake --version
+          python3 --version
+
+      - name: Clone upstream CrossDesk and checkout pinned MiniRTC
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf crossdesk
+
+          git clone --no-checkout https://github.com/kunkundi/crossdesk.git crossdesk
+          git -C crossdesk fetch --depth 1 origin "${CROSSDESK_REF}" || git -C crossdesk fetch origin "${CROSSDESK_REF}"
+          git -C crossdesk checkout --detach FETCH_HEAD
+
+          git -C crossdesk submodule sync --recursive
+          git -C crossdesk submodule update --init --recursive
+
+          MINIRTC_DIR="crossdesk/deps/submodules/minirtc"
+          if [[ ! -d "${MINIRTC_DIR}" ]]; then
+            echo "Expected MiniRTC submodule directory not found: ${MINIRTC_DIR}" >&2
+            exit 1
+          fi
+
+          git -C "${MINIRTC_DIR}" remote set-url origin https://github.com/kunkundi/minirtc.git
+          git -C "${MINIRTC_DIR}" fetch --depth 1 origin "${MINIRTC_REF}" || git -C "${MINIRTC_DIR}" fetch origin "${MINIRTC_REF}"
+          git -C "${MINIRTC_DIR}" checkout --detach FETCH_HEAD
+
+          CROSSDESK_HEAD="$(git -C crossdesk rev-parse HEAD)"
+          MINIRTC_HEAD="$(git -C "${MINIRTC_DIR}" rev-parse HEAD)"
+          echo "CROSSDESK_HEAD=${CROSSDESK_HEAD}" >> "$GITHUB_ENV"
+          echo "MINIRTC_HEAD=${MINIRTC_HEAD}" >> "$GITHUB_ENV"
+          echo "CrossDesk HEAD: ${CROSSDESK_HEAD}"
+          echo "MiniRTC   HEAD: ${MINIRTC_HEAD}"
+
+      - name: Apply MiniRTC patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/patch_minirtc.py crossdesk/deps/submodules/minirtc
+
+      - name: Resolve CrossDesk version and Release tag
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_TAG_TRIMMED="$(echo "${UPSTREAM_TAG}" | xargs)"
+          if [[ "${UPSTREAM_TAG_TRIMMED}" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[0-9]+)?-[0-9]{8}$ ]]; then
+            VERSION_NUM="${UPSTREAM_TAG_TRIMMED}"
+          else
+            BASE_VERSION=""
+            if [[ -f "crossdesk/scripts/version.py" ]]; then
+              BASE_VERSION="$(python3 crossdesk/scripts/version.py show desktop --field version 2>/dev/null || true)"
+              BASE_VERSION="$(echo "${BASE_VERSION}" | xargs)"
+            fi
+            if [[ -z "${BASE_VERSION}" ]]; then
+              BASE_VERSION="1.7.11"
+            fi
+            BASE_VERSION="${BASE_VERSION#v}"
+            BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+            VERSION_NUM="v${BASE_VERSION}-${BUILD_DATE}"
+          fi
+
+          INPUT_TAG_TRIMMED="$(echo "${INPUT_RELEASE_TAG}" | xargs)"
+          if [[ -n "${INPUT_TAG_TRIMMED}" ]]; then
+            RELEASE_TAG="${INPUT_TAG_TRIMMED}"
+          else
+            RELEASE_TAG="${VERSION_NUM}-amf-fix"
+          fi
+
+          echo "VERSION_NUM=${VERSION_NUM}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "Resolved VERSION_NUM = ${VERSION_NUM}"
+          echo "Resolved RELEASE_TAG = ${RELEASE_TAG}"
+
+      - name: Update Xmake repositories and build CrossDesk (macOS arm64 Release)
+        working-directory: crossdesk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Sanity check: ensure patched MiniRTC working tree has not been overwritten.
+          if git -C deps/submodules/minirtc diff --quiet; then
+            echo "MiniRTC working tree is unexpectedly clean; patch was lost before build." >&2
+            exit 1
+          fi
+
+          xmake repo -u
+          xmake f --target_minver="${MACOSX_DEPLOYMENT_TARGET}" \
+            --CROSSDESK_VERSION="${VERSION_NUM}" \
+            --USE_CUDA=false \
+            -vyD
+          xmake b -vy crossdesk
+
+      - name: Package and verify macOS arm64 installer (.pkg)
+        working-directory: crossdesk
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x ./apps/desktop/scripts/macos/pkg_arm64.sh ./apps/desktop/scripts/macos/verify_app.sh
+          ./apps/desktop/scripts/macos/pkg_arm64.sh "${VERSION_NUM}"
+
+          OFFICIAL_PKG="crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+          if [[ ! -s "${OFFICIAL_PKG}" ]]; then
+            echo "Expected official macOS pkg not found or empty: ${OFFICIAL_PKG}" >&2
+            exit 1
+          fi
+
+          VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdesk-macos-pkg.XXXXXX")"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          pkgutil --expand-full "${OFFICIAL_PKG}" "${VERIFY_DIR}/expanded"
+          APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDesk.app' -print -quit)"
+          if [[ -z "${APP_PATH}" ]]; then
+            echo "CrossDesk.app is missing from ${OFFICIAL_PKG}" >&2
+            exit 1
+          fi
+          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "arm64" "${MACOS_SDK_VERSION}"
+
+          RELEASE_OUT="${GITHUB_WORKSPACE}/${RELEASE_DIR}"
+          mkdir -p "${RELEASE_OUT}"
+          cp -f "${OFFICIAL_PKG}" "${RELEASE_OUT}/${MACOS_PKG}"
+          ls -lh "${RELEASE_OUT}/${MACOS_PKG}"
+
+      - name: Generate SHA256 checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_OUT="${GITHUB_WORKSPACE}/${RELEASE_DIR}"
+          PKG_FILE="${RELEASE_OUT}/${MACOS_PKG}"
+          if [[ ! -s "${PKG_FILE}" ]]; then
+            echo "Missing macOS release asset: ${PKG_FILE}" >&2
+            exit 1
+          fi
+
+          HASH="$(shasum -a 256 "${PKG_FILE}" | awk '{print $1}')"
+          CHECKSUM_LINE="${HASH}  ${MACOS_PKG}"
+          printf '%s\n' "${CHECKSUM_LINE}" > "${RELEASE_OUT}/SHA256SUMS-macos-arm64.txt"
+          echo "Generated SHA256SUMS-macos-arm64.txt: ${CHECKSUM_LINE}"
+
+          CROSSDESK_SHORT="${CROSSDESK_HEAD:0:12}"
+          MINIRTC_SHORT="${MINIRTC_HEAD:0:12}"
+
+          {
+            echo "## CrossDesk macOS arm64 (Bitrate & Native-Res Fix)"
+            echo ""
+            echo "### 产物说明"
+            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS 14+) 安装包（ad-hoc 签名，未公证）"
+            echo "- \`SHA256SUMS-macos-arm64.txt\`：SHA-256 校验值文件"
+            echo ""
+            echo "### macOS 安装提示（无 Apple Developer ID 公证）"
+            echo "- 双击被 Gatekeeper 拦截时，请右键点击 \`.pkg\` 选择「打开」，或在终端运行："
+            echo "  \`\`\`bash"
+            echo "  sudo installer -pkg ${MACOS_PKG} -target /"
+            echo "  sudo xattr -rd com.apple.quarantine /Applications/CrossDesk.app"
+            echo "  \`\`\`"
+            echo "- 升级后如录屏或辅助功能权限失效，请在「系统设置 → 隐私与安全性」中移除旧项并重新授权。"
+            echo ""
+            echo "### 上游源码基线"
+            if [[ -n "${UPSTREAM_TAG}" ]]; then
+              echo "- **上游 Release**：[\`${UPSTREAM_TAG}\`](https://github.com/kunkundi/crossdesk/releases/tag/${UPSTREAM_TAG})"
+            fi
+            echo "- **CrossDesk**：[\`${CROSSDESK_SHORT}\`](https://github.com/kunkundi/crossdesk/commit/${CROSSDESK_HEAD}) (\`${VERSION_NUM}\`)"
+            echo "- **MiniRTC**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
+            echo ""
+            echo "### 已生效的 MiniRTC 补丁（macOS）"
+            echo "- **下调高分辨率码率上限并锁定原生分辨率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；「画面质量（高/中/低）」与「画面偏好（画质优先/均衡/流畅优先）」不再缩小分辨率，改为按倍率调节码率与帧率策略。"
+            echo ""
+            echo "### SHA-256 校验值"
+            echo '```text'
+            echo "${CHECKSUM_LINE}"
+            echo '```'
+          } > "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Upload macOS arm64 build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrossDesk-macos-arm64-amf-fix
+          path: ${{ env.RELEASE_DIR }}/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: CrossDesk macOS arm64 (AMF Fix) ${{ env.VERSION_NUM }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: ${{ env.RELEASE_DIR }}/*
+          make_latest: true

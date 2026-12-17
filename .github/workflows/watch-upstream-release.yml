@@ -17,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -46,8 +47,8 @@ jobs:
           fi
           python3 scripts/check_upstream_release.py "${args[@]}"
 
-  build-and-release:
-    name: Build Windows x64 for ${{ needs.check-upstream.outputs.upstream_tag }}
+  build-windows-x64:
+    name: Build Windows x64 (${{ needs.check-upstream.outputs.upstream_tag }})
     needs: check-upstream
     if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
     permissions:
@@ -56,6 +57,115 @@ jobs:
     with:
       crossdesk_ref: ${{ needs.check-upstream.outputs.crossdesk_ref }}
       minirtc_ref: ${{ needs.check-upstream.outputs.minirtc_ref }}
-      publish_release: true
+      publish_release: false
       release_tag: ${{ needs.check-upstream.outputs.release_tag }}
       upstream_tag: ${{ needs.check-upstream.outputs.upstream_tag }}
+
+  build-macos-arm64:
+    name: Build macOS arm64 (${{ needs.check-upstream.outputs.upstream_tag }})
+    needs: check-upstream
+    if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-macos-arm64.yml
+    with:
+      crossdesk_ref: ${{ needs.check-upstream.outputs.crossdesk_ref }}
+      minirtc_ref: ${{ needs.check-upstream.outputs.minirtc_ref }}
+      publish_release: false
+      release_tag: ${{ needs.check-upstream.outputs.release_tag }}
+      upstream_tag: ${{ needs.check-upstream.outputs.upstream_tag }}
+
+  publish-release:
+    name: Publish Release (${{ needs.check-upstream.outputs.release_tag }})
+    needs: [check-upstream, build-windows-x64, build-macos-arm64]
+    if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+      RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
+      CROSSDESK_HEAD: ${{ needs.check-upstream.outputs.crossdesk_ref }}
+      MINIRTC_HEAD: ${{ needs.check-upstream.outputs.minirtc_ref }}
+      WIN_SETUP: CrossDesk-windows-x64-amf-fix-setup.exe
+      WIN_PORTABLE: CrossDesk-windows-x64-amf-fix-portable.zip
+      MACOS_PKG: CrossDesk-macos-arm64-amf-fix.pkg
+
+    steps:
+      - name: Download Windows x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CrossDesk-windows-x64-amf-fix
+          path: downloaded/win
+
+      - name: Download macOS arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CrossDesk-macos-arm64-amf-fix
+          path: downloaded/macos
+
+      - name: Assemble release assets, SHA256SUMS.txt, and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-assets
+          cp -f "downloaded/win/${WIN_SETUP}" "release-assets/${WIN_SETUP}"
+          cp -f "downloaded/win/${WIN_PORTABLE}" "release-assets/${WIN_PORTABLE}"
+          cp -f "downloaded/macos/${MACOS_PKG}" "release-assets/${MACOS_PKG}"
+
+          (
+            cd release-assets
+            sha256sum "${WIN_SETUP}" "${WIN_PORTABLE}" "${MACOS_PKG}" > SHA256SUMS.txt
+          )
+          echo "Unified SHA256SUMS.txt:"
+          cat release-assets/SHA256SUMS.txt
+
+          CROSSDESK_SHORT="${CROSSDESK_HEAD:0:12}"
+          MINIRTC_SHORT="${MINIRTC_HEAD:0:12}"
+
+          {
+            echo "## CrossDesk Windows x64 & macOS arm64 (AMD AMF & Bitrate Fix)"
+            echo ""
+            echo "### 产物说明"
+            echo "- \`${WIN_SETUP}\`：Windows x64 安装版（含系统服务、无人值守、虚拟显示驱动与 VB-CABLE）"
+            echo "- \`${WIN_PORTABLE}\`：Windows x64 免安装便携版（解压即用）"
+            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS 14+) 安装包（ad-hoc 签名，未公证）"
+            echo "- \`SHA256SUMS.txt\`：全平台产物 SHA-256 校验值"
+            echo ""
+            echo "### macOS 安装提示（未公证 ad-hoc 签名）"
+            echo "- 双击被 Gatekeeper 拦截时，请右键点击 \`.pkg\` 选择「打开」，或在终端执行："
+            echo "  \`\`\`bash"
+            echo "  sudo installer -pkg ${MACOS_PKG} -target /"
+            echo "  sudo xattr -rd com.apple.quarantine /Applications/CrossDesk.app"
+            echo "  \`\`\`"
+            echo "- 升级后如录屏或辅助功能权限失效，请在「系统设置 → 隐私与安全性」中移除旧项并重新授权。"
+            echo ""
+            echo "### 上游源码基线"
+            echo "- **上游 Release**：[\`${UPSTREAM_TAG}\`](https://github.com/kunkundi/crossdesk/releases/tag/${UPSTREAM_TAG})"
+            echo "- **CrossDesk**：[\`${CROSSDESK_SHORT}\`](https://github.com/kunkundi/crossdesk/commit/${CROSSDESK_HEAD})"
+            echo "- **MiniRTC**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
+            echo "- **AMD AMF SDK**（Windows x64）：v1.4.35 (\`ba07d1b3c7c7\`)"
+            echo ""
+            echo "### 已应用的 MiniRTC 补丁"
+            echo "1. **阻止桌面静止 1 秒后回退 WMF**（Windows / \`windows_capture_encoder.cpp\`）：\`ScreenContent\` 或原生 AMD AMF 模式下保持零拷贝 AMF 编码器。"
+            echo "2. **修复兜底 WMF \`AMDh265Encoder\` 画质与低码率锁死**（Windows / \`wmf_video_encoder.cpp\`）：\`QualityVsSpeed\` 提高至 \`60\`；不支持动态修改码率时设置 \`6 Mbps\` 初始保底。"
+            echo "3. **优化原生 AMD AMF HEVC 静态画质与峰值控制**（Windows / \`amf_video_encoder.cpp\`）：优先 \`LATENCY_CONSTRAINED_VBR\`、动态 \`PEAK_BITRATE\` 超调收紧至 \`1.2x\`、按画面偏好设置 \`MAX_QP_I/P\`（\`32/34\`、\`34/38\`、\`36/42\`），关闭 \`VBAQ\` 与严格 \`ENFORCE_HRD\`。"
+            echo "4. **下调高分辨率码率上限并锁定原生分辨率**（Windows & macOS / \`video_bitrate.cpp\` + \`resolution_adapter.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；「画面质量」与「画面偏好」全程不降分辨率，改为按倍率动态调节码率与帧率策略。"
+            echo ""
+            echo "### SHA-256 校验值"
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } > "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Publish unified GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: CrossDesk ${{ env.UPSTREAM_TAG }} (AMF & Bitrate Fix)
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: release-assets/*
+          make_latest: true
