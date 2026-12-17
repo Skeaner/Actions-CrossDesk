@@ -1,0 +1,61 @@
+name: Watch Upstream CrossDesk Release
+
+on:
+  schedule:
+    # Check upstream kunkundi/crossdesk releases every 6 hours (UTC)
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force build the latest upstream CrossDesk release even if already published here"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: watch-upstream-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check-upstream:
+    name: Check upstream CrossDesk release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      crossdesk_ref: ${{ steps.check.outputs.crossdesk_ref }}
+      minirtc_ref: ${{ steps.check.outputs.minirtc_ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check latest upstream desktop release and MiniRTC HEAD
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+        run: |
+          args=()
+          if [[ "${FORCE_BUILD}" == "true" ]]; then
+            args+=(--force-build)
+          fi
+          python3 scripts/check_upstream_release.py "${args[@]}"
+
+  build-and-release:
+    name: Build Windows x64 for ${{ needs.check-upstream.outputs.upstream_tag }}
+    needs: check-upstream
+    if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-windows-x64.yml
+    with:
+      crossdesk_ref: ${{ needs.check-upstream.outputs.crossdesk_ref }}
+      minirtc_ref: ${{ needs.check-upstream.outputs.minirtc_ref }}
+      publish_release: true
+      release_tag: ${{ needs.check-upstream.outputs.release_tag }}
+      upstream_tag: ${{ needs.check-upstream.outputs.upstream_tag }}

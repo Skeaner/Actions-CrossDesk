@@ -8,9 +8,13 @@
 
 ```text
 .
-├── .github/workflows/build-windows-x64.yml   # Windows x64 自动构建、双包打包与 Release 发布工作流
-├── scripts/patch_minirtc.py                  # MiniRTC C++ 源码自动补丁与锚点校验脚本
-└── README.md                                 # 项目说明文档
+├── .github/workflows/
+│   ├── build-windows-x64.yml         # Windows x64 自动构建、双包打包与 Release 发布（支持手动 & workflow_call）
+│   └── watch-upstream-release.yml    # 每 6 小时自动检测上游新 Release 并触发构建（同时支持手动执行）
+├── scripts/
+│   ├── check_upstream_release.py     # 上游 CrossDesk Release 筛选、去重与 MiniRTC 最新 commit 解析脚本
+│   └── patch_minirtc.py              # MiniRTC C++ 源码自动补丁与锚点校验脚本
+└── README.md                         # 项目说明文档
 ```
 
 ---
@@ -33,7 +37,15 @@
 
 ## 使用方法
 
-### 1. 手动触发构建
+### 1. 自动检测上游新 Release（推荐）
+
+工作流 **Watch Upstream CrossDesk Release**（`.github/workflows/watch-upstream-release.yml`）默认 **每 6 小时**（`cron: "15 */6 * * *"`）自动执行一次，也可在 **Actions → Watch Upstream CrossDesk Release → Run workflow** 中手动触发：
+
+- 自动查询上游 `kunkundi/crossdesk` 正式桌面端 Release（自动过滤 `draft`、`prerelease`、滚动 `latest` 标签及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`）；
+- 以本仓库是否存在 `<上游ReleaseTag>-amf-fix`（例如 `v1.7.11-20261215-amf-fix`）作为无状态去重依据：已发布时仅跑 5 秒轻量检测即跳过，不消耗 Windows 构建配额；
+- 检测到新版本（或手动勾选 `force_build: true`）时，自动解析该上游 Release 对应的 **CrossDesk commit SHA** 以及 `kunkundi/minirtc` 默认分支的 **最新 commit SHA**，并通过 `workflow_call` 调用 `build-windows-x64.yml` 完成双包构建与 GitHub Release 发布（无需额外配置 PAT）。
+
+### 2. 手动触发自定义构建
 
 在 GitHub 仓库页面进入 **Actions → Build CrossDesk Windows x64 (AMD AMF H.265 Fix) → Run workflow**，可按需填写以下输入参数：
 
@@ -46,7 +58,7 @@
 
 > **提示**：工作流需写入 Release，仓库设置需确保 **Settings → Actions → General → Workflow permissions** 允许 `GITHUB_TOKEN` 具有读写权限（或依赖工作流内已声明的 `permissions: contents: write`）。
 
-### 2. 下载产物
+### 3. 下载产物
 
 构建完成后可在 **Releases** 页面或本次 Workflow 的 **Artifacts** 中下载：
 
@@ -54,7 +66,7 @@
 - **`CrossDesk-windows-x64-amf-fix-portable.zip`**：Windows x64 免安装便携版（解压即用，配置和数据保存在程序同级目录）。
 - **`SHA256SUMS.txt`**：上述两个文件的 SHA-256 校验值。
 
-### 3. 构建环境说明
+### 4. 构建环境说明
 
 - Runner 与上游官方 Windows 构建一致，固定为 `windows-2022`（VS 2022 / MSVC 19.4x），避免 `windows-latest`（MSVC 19.52+）编译 `dav1d 1.4.3` 时触发 `C7780` 预处理器错误。
 - 工具链与依赖与官方 `kunkundi/crossdesk` 保持一致：`xmake 3.1.1`、AMD AMF SDK `v1.4.35`（`--AMD_AMF_SDK_DIR`）、CUDA `12.6.3`（`--USE_CUDA=true`）以及官方 `pkg.ps1` / NSIS 打包脚本。

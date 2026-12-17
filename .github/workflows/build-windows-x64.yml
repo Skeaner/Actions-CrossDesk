@@ -23,25 +23,52 @@ on:
         required: false
         type: string
         default: ""
+  workflow_call:
+    inputs:
+      crossdesk_ref:
+        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+      minirtc_ref:
+        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        required: false
+        type: string
+        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+      publish_release:
+        description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        required: false
+        type: string
+        default: ""
+      upstream_tag:
+        description: "Upstream CrossDesk Release tag that triggered this build"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
-
-env:
-  XMAKE_MIN_VERSION: "3.1.1"
-  XMAKE_GLOBALDIR: D:\xmake_global
-  AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
-  CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
-  MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
-  INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
-  PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
-  RELEASE_DIR: release-assets
 
 jobs:
   build-windows-x64:
     name: Build Windows x64 Release (AMF Fix)
     # Match upstream kunkundi/crossdesk: windows-latest (MSVC 19.52+) breaks dav1d 1.4.3 with C7780
     runs-on: windows-2022
+    env:
+      XMAKE_MIN_VERSION: "3.1.1"
+      XMAKE_GLOBALDIR: D:\xmake_global
+      AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
+      CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
+      MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
+      UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+      INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
+      PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
+      RELEASE_DIR: release-assets
 
     steps:
       - name: Checkout patch repository
@@ -139,17 +166,22 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $baseVersion = ""
-          if (Test-Path -LiteralPath "crossdesk\scripts\version.py") {
-            $baseVersion = (python crossdesk/scripts/version.py show desktop --field version).Trim()
-            if ($LASTEXITCODE -ne 0) { $baseVersion = "" }
+          $upstreamTag = "$env:UPSTREAM_TAG".Trim()
+          if ($upstreamTag -match '^v[0-9]+(\.[0-9]+){1,3}(-[0-9]+)?-[0-9]{8}$') {
+            $versionNum = $upstreamTag
+          } else {
+            $baseVersion = ""
+            if (Test-Path -LiteralPath "crossdesk\scripts\version.py") {
+              $baseVersion = (python crossdesk/scripts/version.py show desktop --field version).Trim()
+              if ($LASTEXITCODE -ne 0) { $baseVersion = "" }
+            }
+            if ([string]::IsNullOrWhiteSpace($baseVersion)) {
+              $baseVersion = "1.7.11"
+            }
+            $baseVersion = $baseVersion.TrimStart("v")
+            $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
+            $versionNum = "v$baseVersion-$buildDate"
           }
-          if ([string]::IsNullOrWhiteSpace($baseVersion)) {
-            $baseVersion = "1.7.11"
-          }
-          $baseVersion = $baseVersion.TrimStart("v")
-          $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
-          $versionNum = "v$baseVersion-$buildDate"
           $releaseTag = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
             "$versionNum-amf-fix"
           } else {
@@ -314,6 +346,12 @@ jobs:
           $crossdeskShort = $env:CROSSDESK_HEAD.Substring(0, [Math]::Min(12, $env:CROSSDESK_HEAD.Length))
           $minirtcShort = $env:MINIRTC_HEAD.Substring(0, [Math]::Min(12, $env:MINIRTC_HEAD.Length))
 
+          $upstreamReleaseLine = if (![string]::IsNullOrWhiteSpace($env:UPSTREAM_TAG)) {
+            "- **上游 Release**：[``$($env:UPSTREAM_TAG)``](https://github.com/kunkundi/crossdesk/releases/tag/$($env:UPSTREAM_TAG))"
+          } else {
+            $null
+          }
+
           $notes = @(
             "## CrossDesk Windows x64 (AMD AMF H.265 Fix)",
             "",
@@ -322,7 +360,12 @@ jobs:
             "- ``$($env:PORTABLE_ZIP)``：Windows x64 免安装便携版（解压即用，配置保存在程序同级目录）",
             "- ``SHA256SUMS.txt``：SHA-256 校验值文件",
             "",
-            "### 上游源码基线",
+            "### 上游源码基线"
+          )
+          if ($upstreamReleaseLine) {
+            $notes += $upstreamReleaseLine
+          }
+          $notes += @(
             "- **CrossDesk**：[``$crossdeskShort``](https://github.com/kunkundi/crossdesk/commit/$($env:CROSSDESK_HEAD)) (``$($env:VERSION_NUM)``)",
             "- **MiniRTC**：[``$minirtcShort``](https://github.com/kunkundi/minirtc/commit/$($env:MINIRTC_HEAD))",
             "- **AMD AMF SDK**：v1.4.35 (``ba07d1b3c7c7``)",
