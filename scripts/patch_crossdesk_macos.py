@@ -182,7 +182,7 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         f"{c_indent}  else ++s_idle_frames_window;\n"
         f"{c_indent}  const auto dirty_now = std::chrono::steady_clock::now();\n"
         f"{c_indent}  if (dirty_now - s_last_dirty_log >= std::chrono::seconds(10)) {{\n"
-        f'{c_indent}    LOG_INFO("SCK dirtyRects (10s): dirty={{}} skipped_idle={{}} nil={{}} count={{}} sample={{:.0f}}x{{:.0f}}",\n'
+        f'{c_indent}    LOG_DEBUG("SCK dirtyRects (10s): dirty={{}} skipped_idle={{}} nil={{}} count={{}} sample={{:.0f}}x{{:.0f}}",\n'
         f"{c_indent}             s_dirty_frames_window, s_idle_frames_window, dirty_rects == nil,\n"
         f"{c_indent}             dirty_rects ? static_cast<size_t>([dirty_rects count]) : 0U,\n"
         f"{c_indent}             sample_rect.size.width, sample_rect.size.height);\n"

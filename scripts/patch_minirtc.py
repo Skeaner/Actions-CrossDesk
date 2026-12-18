@@ -1160,14 +1160,25 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         and "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe)" in text
     )
 
-    # 10a: Add captured_timestamp to FrameCallbackContext.
+    # 10a: Add <cmath> (for std::log2 / std::ceil in leaky-bucket NextFrameQp) and
+    #      captured_timestamp to FrameCallbackContext.
+    updated = text
+    if has_base_frame_qp and "#include <cmath>" not in updated:
+        updated = replace_exact_once(
+            updated,
+            r"#include <atomic>",
+            "#include <atomic>\n#include <cmath>",
+            description="include <cmath> for VideoToolbox BaseFrameQP logarithmic jump",
+            path=path,
+        )
+
     ctx_pattern = (
         r"(?P<indent>[ \t]*)struct FrameCallbackContext \{\n"
         r"[ \t]*function<int\(const EncodedFrame&\)> callback;\n"
         r"[ \t]*uint64_t generation = 0;\n"
         r"[ \t]*\};"
     )
-    ctx_match = re.search(ctx_pattern, text)
+    ctx_match = re.search(ctx_pattern, updated)
     if not ctx_match:
         raise PatchError(f"[{path}] Could not locate FrameCallbackContext struct.")
     ctx_indent = ctx_match.group("indent")
@@ -1179,7 +1190,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         f"{ctx_indent}}};"
     )
     updated = replace_exact_once(
-        text,
+        updated,
         ctx_pattern,
         ctx_replacement,
         description="add captured_timestamp to VideoToolbox FrameCallbackContext",
@@ -1215,8 +1226,9 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     sm_indent = sm_match.group("indent")
     window_members = (
         f"\n{sm_indent}std::atomic<uint64_t> window_encoded_bytes_{{0}};\n"
-        f"{sm_indent}int64_t rate_window_start_ms_ = 0;\n"
-        f"{sm_indent}double last_window_bps_ = 0.0;"
+        f"{sm_indent}std::atomic<uint32_t> window_encoded_frames_{{0}};\n"
+        f"{sm_indent}double bucket_bytes_ = 0.0;\n"
+        f"{sm_indent}int64_t last_bucket_ms_ = 0;"
         if has_base_frame_qp
         else ""
     )
@@ -1268,8 +1280,9 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         raise PatchError(f"[{path}] Could not locate VideoToolboxEncoder::Impl::ResetCodecState.")
     window_reset = (
         "\n  window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
-        "  rate_window_start_ms_ = 0;\n"
-        "  last_window_bps_ = 0.0;"
+        "  window_encoded_frames_.store(0, std::memory_order_relaxed);\n"
+        "  bucket_bytes_ = 0.0;\n"
+        "  last_bucket_ms_ = 0;"
         if has_base_frame_qp
         else ""
     )
@@ -1288,7 +1301,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     )
 
     # 10d2: Enable Apple Silicon HEVC BaseFrameQP closed-loop control from frame 0 (no low-bitrate gate),
-    #       and combine 1-frame byte reaction with 250ms rolling bitrate integration + crisp QP floor (22..28).
+    #       using a per-frame leaky bucket + logarithmic 6*log2(ratio) instant QP jump + crisp QP floor (28..32).
     if has_base_frame_qp:
         reset_res_pattern = (
             r"(?P<indent>[ \t]*)ResetCodecState\(\);\n"
@@ -1303,7 +1316,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
             f"{rr_indent}if (limit_desktop_refresh_ && low_latency_active_) {{\n"
             f"{rr_indent}  frame_qp_option_ = FrameQPOption(session_);\n"
             f"{rr_indent}  if (frame_qp_option_) {{\n"
-            f'{rr_indent}    LOG_INFO("VideoToolbox HEVC BaseFrameQP closed-loop enabled ({{}}x{{}}, bitrate_bps={{}})",\n'
+            f'{rr_indent}    LOG_INFO("VideoToolbox HEVC BaseFrameQP leaky-bucket closed-loop enabled ({{}}x{{}}, bitrate_bps={{}})",\n'
             f"{rr_indent}             width_, height_, average_bitrate_);\n"
             f"{rr_indent}  }}\n"
             f"{rr_indent}}}\n"
@@ -1326,53 +1339,62 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         next_qp_replacement = (
             "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe) {\n"
             "  const auto bytes = static_cast<int64_t>(last_delta_bytes_.exchange(0));\n"
+            "  const uint64_t recent_bytes =\n"
+            "      window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
+            "  const uint32_t recent_frames =\n"
+            "      window_encoded_frames_.exchange(0, std::memory_order_relaxed);\n"
             "  const auto now = clock_->CurrentTimeMs();\n"
             "  const bool sparse = last_frame_qp_ms_ > 0 && now - last_frame_qp_ms_ >= 500;\n"
             "  last_frame_qp_ms_ = now;\n"
-            "  // Update 250 ms rolling bitrate window to catch sustained scroll overshoot.\n"
-            "  bool window_overshoot_hard = false;\n"
-            "  bool window_overshoot_soft = false;\n"
-            "  if (rate_window_start_ms_ == 0) {\n"
-            "    rate_window_start_ms_ = now;\n"
-            "    window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
-            "  } else if (now - rate_window_start_ms_ >= 250) {\n"
-            "    const int64_t elapsed_ms = now - rate_window_start_ms_;\n"
-            "    const uint64_t window_bytes = window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
-            "    rate_window_start_ms_ = now;\n"
-            "    last_window_bps_ = static_cast<double>(window_bytes) * 8000.0 / static_cast<double>(elapsed_ms);\n"
-            "    if (average_bitrate_ > 0) {\n"
-            "      window_overshoot_hard = last_window_bps_ > static_cast<double>(average_bitrate_) * 1.30;\n"
-            "      window_overshoot_soft = last_window_bps_ > static_cast<double>(average_bitrate_) * 1.08;\n"
-            "    }\n"
-            "  }\n"
-            "  const int fps = sparse ? 12 : std::max(expected_fps_, std::min(30, max_fps_));\n"
+            "  // Keep per-frame budget anchored to active motion fps so a post-idle scroll\n"
+            "  // cannot spend an inflated sparse-frame budget at low QP.\n"
+            "  const int fps = std::max(expected_fps_, std::min(30, max_fps_));\n"
             "  const int64_t budget = std::max(1, average_bitrate_ / (8 * std::max(1, fps)));\n"
+            "  const double budget_d = static_cast<double>(budget);\n"
+            "  // Update per-frame leaky bucket immediately on every encode call so async\n"
+            "  // VideoToolbox completions are never missed or delayed by a 250 ms window.\n"
+            "  const int64_t elapsed_ms =\n"
+            "      last_bucket_ms_ > 0 ? std::clamp<int64_t>(now - last_bucket_ms_, 0, 500) : 0;\n"
+            "  last_bucket_ms_ = now;\n"
+            "  if (average_bitrate_ > 0 && elapsed_ms > 0) {\n"
+            "    const double leak_bytes =\n"
+            "        static_cast<double>(average_bitrate_) * static_cast<double>(elapsed_ms) / 8000.0;\n"
+            "    bucket_bytes_ = std::max(0.0, bucket_bytes_ - leak_bytes);\n"
+            "  }\n"
+            "  bucket_bytes_ = std::min(bucket_bytes_ + static_cast<double>(recent_bytes), budget_d * 16.0);\n"
+            "  const double avg_recent_bytes =\n"
+            "      recent_frames > 0 ? static_cast<double>(recent_bytes) / static_cast<double>(recent_frames)\n"
+            "                        : static_cast<double>(recent_bytes);\n"
+            "  const double measured_bytes = std::max(static_cast<double>(bytes), avg_recent_bytes);\n"
+            "  const double frame_ratio = measured_bytes / budget_d;\n"
+            "  const double bucket_ratio = bucket_bytes_ / budget_d;\n"
             "  const auto pixels = std::max<int64_t>(1, int64_t(width_) * height_);\n"
-            "  // Keep desktop QP floor at 22..28 so static text stays crisp without triggering\n"
-            "  // a huge first-frame burst (as QP=14 did) when scrolling begins.\n"
-            "  const int floor = std::clamp(30 - int(2LL * average_bitrate_ / pixels), 22, 28);\n"
-            "  const bool window_allows_refine =\n"
-            "      average_bitrate_ <= 0 || last_window_bps_ <= static_cast<double>(average_bitrate_) * 0.90;\n"
+            "  // Keep static desktop QP floor at 28..32 (crisp Retina text without a massive\n"
+            "  // 300-500 KB first-frame motion burst when scrolling starts).\n"
+            "  const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);\n"
             "  if (keyframe || frame_qp_ <= 0) {\n"
-            "    frame_qp_ = RefreshQp();\n"
+            "    frame_qp_ = std::clamp(std::max(floor, RefreshQp()), floor, 51);\n"
+            "    if (bucket_ratio > 3.0) frame_qp_ = std::max(frame_qp_, 42);\n"
             "    small_frames_ = 0;\n"
-            "  } else if (10 * bytes > 11 * budget || window_overshoot_hard || window_overshoot_soft) {\n"
-            "    int step = 0;\n"
-            "    if (10 * bytes > 11 * budget) {\n"
-            "      step = bytes > 4 * budget ? 6\n"
-            "           : bytes > 2 * budget ? 4\n"
-            "           : 2 * bytes > 3 * budget ? 2 : 1;\n"
-            "    }\n"
-            "    if (window_overshoot_hard) step = std::max(step, 4);\n"
-            "    else if (window_overshoot_soft) step = std::max(step, 2);\n"
-            "    frame_qp_ = std::min(51, frame_qp_ + step);\n"
+            "  } else if (recent_bytes > 0 && (frame_ratio > 1.15 || bucket_ratio > 2.5)) {\n"
+            "    // HEVC halves frame size roughly every +6 QP: jump immediately in one frame.\n"
+            "    const double pressure =\n"
+            "        std::max(frame_ratio, bucket_ratio > 2.5 ? bucket_ratio / 1.5 : 1.0);\n"
+            "    const int jump = std::max(1, static_cast<int>(std::ceil(6.0 * std::log2(pressure))));\n"
+            "    frame_qp_ = std::min(51, frame_qp_ + jump);\n"
+            "    if (bucket_ratio > 4.0) frame_qp_ = std::max(frame_qp_, 42);\n"
+            "    if (bucket_ratio > 8.0) frame_qp_ = std::max(frame_qp_, 47);\n"
             "    small_frames_ = 0;\n"
-            "  } else if (bytes > 0) {\n"
-            "    if (10 * bytes >= 7 * budget || !window_allows_refine) {\n"
+            "  } else if (recent_bytes == 0 && bucket_ratio > 3.0) {\n"
+            "    // Async frames still in flight while leaky bucket is heavily loaded: hold high QP.\n"
+            "    if (bucket_ratio > 4.0) frame_qp_ = std::max(frame_qp_, 42);\n"
+            "    if (bucket_ratio > 8.0) frame_qp_ = std::max(frame_qp_, 47);\n"
+            "    small_frames_ = 0;\n"
+            "  } else if (recent_bytes > 0) {\n"
+            "    if (frame_ratio >= 0.75 || bucket_ratio >= 1.25) {\n"
             "      small_frames_ = 0;\n"
-            "    } else if (sparse || ++small_frames_ >= 2) {\n"
-            "      const int step = sparse ? 2 : 1;\n"
-            "      frame_qp_ = std::max(floor, frame_qp_ - step);\n"
+            "    } else if (sparse || ++small_frames_ >= 3) {\n"
+            "      frame_qp_ = std::max(floor, frame_qp_ - 1);\n"
             "      small_frames_ = 0;\n"
             "    }\n"
             "  }\n"
@@ -1383,7 +1405,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
             updated,
             next_qp_pattern,
             next_qp_replacement,
-            description="upgrade NextFrameQp with 250ms rolling bitrate integration and QP 22..28 floor",
+            description="upgrade NextFrameQp with per-frame leaky bucket, logarithmic QP jump, and QP 28..32 floor",
             path=path,
         )
 
@@ -1549,7 +1571,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10h: Accumulate encoded frame bytes for NextFrameQp's 250ms rolling bitrate integrator.
+    # 10h: Accumulate encoded frame bytes & count for NextFrameQp's per-frame leaky bucket.
     if has_base_frame_qp:
         cb_bytes_pattern = (
             r"(?P<indent>[ \t]*)if \(context\.callback &&\n"
@@ -1562,13 +1584,14 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         cb_bytes_replacement = (
             f"{cb_indent}if (context.callback &&\n"
             f"{cb_indent}    context.generation == session_generation_.load()) {{\n"
-            f"{cb_indent}  window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);"
+            f"{cb_indent}  window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);\n"
+            f"{cb_indent}  window_encoded_frames_.fetch_add(1, std::memory_order_relaxed);"
         )
         updated = replace_exact_once(
             updated,
             cb_bytes_pattern,
             cb_bytes_replacement,
-            description="accumulate encoded frame bytes for VideoToolbox BaseFrameQP rolling window",
+            description="accumulate encoded frame bytes and count for VideoToolbox BaseFrameQP leaky bucket",
             path=path,
         )
 
@@ -1580,9 +1603,12 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if has_base_frame_qp:
         expected_vt.extend(
             [
-                "VideoToolbox HEVC BaseFrameQP closed-loop enabled",
+                "#include <cmath>",
+                "VideoToolbox HEVC BaseFrameQP leaky-bucket closed-loop enabled",
                 "window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);",
-                "const int floor = std::clamp(30 - int(2LL * average_bitrate_ / pixels), 22, 28);",
+                "window_encoded_frames_.fetch_add(1, std::memory_order_relaxed);",
+                "std::ceil(6.0 * std::log2(pressure))",
+                "const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);",
             ]
         )
     assert_contains(
