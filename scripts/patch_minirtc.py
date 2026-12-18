@@ -1209,10 +1209,20 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not sm_match:
         raise PatchError(f"[{path}] Could not locate seq_ member in VideoToolboxEncoder::Impl.")
     sm_indent = sm_match.group("indent")
+    has_min_qp = "SetMinimumFrameQP(" in updated
+    min_qp_members = (
+        f"\n{sm_indent}std::atomic<uint64_t> window_encoded_bytes_{{0}};\n"
+        f"{sm_indent}int64_t min_qp_window_start_ms_ = 0;\n"
+        f"{sm_indent}int applied_min_qp_ = 0;\n"
+        f"{sm_indent}bool min_qp_supported_ = true;"
+        if has_min_qp
+        else ""
+    )
     seq_member_replacement = (
         f"{sm_indent}int seq_ = 0;\n"
         f"{sm_indent}int64_t last_capture_us_ = -1;\n"
         f"{sm_indent}int64_t encoder_pts_us_ = 0;"
+        f"{min_qp_members}"
     )
     updated = replace_exact_once(
         updated,
@@ -1254,10 +1264,18 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     reset_match = re.search(reset_pattern, updated)
     if not reset_match:
         raise PatchError(f"[{path}] Could not locate VideoToolboxEncoder::Impl::ResetCodecState.")
+    min_qp_reset = (
+        "\n  window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
+        "  min_qp_window_start_ms_ = 0;\n"
+        "  applied_min_qp_ = 0;"
+        if has_min_qp
+        else ""
+    )
     reset_replacement = (
         f"{reset_match.group('head')}\n"
         "  last_capture_us_ = -1;\n"
         "  encoder_pts_us_ = 0;"
+        f"{min_qp_reset}"
     )
     updated = replace_exact_once(
         updated,
@@ -1409,18 +1427,111 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
+    # 10h: Throttled dynamic MinAllowedFrameQP guardrail on macOS 13+ low-latency sessions
+    #      (bounds Apple Silicon HEVC scroll-start overshoot without CBR static padding or per-frame stalls).
+    if has_min_qp:
+        limited_pattern = (
+            r"(?P<indent>[ \t]*)// Hardware without per-frame control can still bound just this IDR\.\n"
+            r"[ \t]*const bool limited = costly && force_keyframe && !frame_qp_option_ &&\n"
+            r"[ \t]*low_latency_active_ && SetMinimumFrameQP\(session_, RefreshQp\(\)\) == noErr;"
+        )
+        lim_match = re.search(limited_pattern, updated)
+        if not lim_match:
+            raise PatchError(f"[{path}] Could not locate VideoToolbox SetMinimumFrameQP IDR block.")
+        lim_indent = lim_match.group("indent")
+        limited_replacement = (
+            f"{lim_indent}if (low_latency_active_ && !frame_qp_option_ && min_qp_supported_ && average_bitrate_ > 0) {{\n"
+            f"{lim_indent}  const int64_t now_ms = clock_->CurrentTimeMs();\n"
+            f"{lim_indent}  if (min_qp_window_start_ms_ == 0) {{\n"
+            f"{lim_indent}    min_qp_window_start_ms_ = now_ms;\n"
+            f"{lim_indent}    window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
+            f"{lim_indent}  }} else if (now_ms - min_qp_window_start_ms_ >= 250) {{\n"
+            f"{lim_indent}    const int64_t elapsed_ms = now_ms - min_qp_window_start_ms_;\n"
+            f"{lim_indent}    const uint64_t bytes = window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
+            f"{lim_indent}    min_qp_window_start_ms_ = now_ms;\n"
+            f"{lim_indent}    const double actual_bps = static_cast<double>(bytes) * 8000.0 / static_cast<double>(elapsed_ms);\n"
+            f"{lim_indent}    const double target_bps = static_cast<double>(average_bitrate_);\n"
+            f"{lim_indent}    int next_min_qp = applied_min_qp_;\n"
+            f"{lim_indent}    if (actual_bps > target_bps * 1.40) {{\n"
+            f"{lim_indent}      next_min_qp = applied_min_qp_ == 0 ? 28 : std::min(42, applied_min_qp_ + 5);\n"
+            f"{lim_indent}    }} else if (actual_bps > target_bps * 1.12) {{\n"
+            f"{lim_indent}      next_min_qp = applied_min_qp_ == 0 ? 26 : std::min(42, applied_min_qp_ + 2);\n"
+            f"{lim_indent}    }} else if (actual_bps < target_bps * 0.75 && applied_min_qp_ > 0) {{\n"
+            f"{lim_indent}      next_min_qp = applied_min_qp_ <= 24 ? 0 : applied_min_qp_ - 4;\n"
+            f"{lim_indent}    }}\n"
+            f"{lim_indent}    if (next_min_qp != applied_min_qp_) {{\n"
+            f"{lim_indent}      const OSStatus qp_status = SetMinimumFrameQP(session_, next_min_qp);\n"
+            f"{lim_indent}      if (qp_status == noErr) {{\n"
+            f"{lim_indent}        applied_min_qp_ = next_min_qp;\n"
+            f"{lim_indent}      }} else if (qp_status == kVTPropertyNotSupportedErr) {{\n"
+            f"{lim_indent}        min_qp_supported_ = false;\n"
+            f"{lim_indent}        applied_min_qp_ = 0;\n"
+            f"{lim_indent}      }}\n"
+            f"{lim_indent}    }}\n"
+            f"{lim_indent}  }}\n"
+            f"{lim_indent}}}\n"
+            f"{lim_indent}// Hardware without per-frame control can still bound just this IDR.\n"
+            f"{lim_indent}const bool limited = costly && force_keyframe && !frame_qp_option_ &&\n"
+            f"{lim_indent}    low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;"
+        )
+        updated = replace_exact_once(
+            updated,
+            limited_pattern,
+            limited_replacement,
+            description="add 250ms throttled MinAllowedFrameQP guardrail in VideoToolboxEncoder::Impl::Encode",
+            path=path,
+        )
+
+        restore_qp_pattern = r"const OSStatus restored = SetMinimumFrameQP\(session_, 0\);"
+        updated = replace_exact_once(
+            updated,
+            restore_qp_pattern,
+            "const OSStatus restored = SetMinimumFrameQP(session_, applied_min_qp_);",
+            description="preserve dynamic applied_min_qp_ after single-IDR RefreshQp restore",
+            path=path,
+        )
+
+        cb_bytes_pattern = (
+            r"(?P<indent>[ \t]*)if \(context\.callback &&\n"
+            r"[ \t]*context\.generation == session_generation_\.load\(\)\) \{"
+        )
+        cb_match = re.search(cb_bytes_pattern, updated)
+        if not cb_match:
+            raise PatchError(f"[{path}] Could not locate HandleEncodedSampleBuffer callback guard.")
+        cb_indent = cb_match.group("indent")
+        cb_bytes_replacement = (
+            f"{cb_indent}if (context.callback &&\n"
+            f"{cb_indent}    context.generation == session_generation_.load()) {{\n"
+            f"{cb_indent}  window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);"
+        )
+        updated = replace_exact_once(
+            updated,
+            cb_bytes_pattern,
+            cb_bytes_replacement,
+            description="accumulate encoded frame bytes for VideoToolbox MinAllowedFrameQP guardrail",
+            path=path,
+        )
+
+    expected_vt = [
+        "int64_t captured_timestamp = 0;",
+        "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
+        "frame.SetCapturedTimestamp(context.captured_timestamp);",
+    ]
+    if has_min_qp:
+        expected_vt.extend(
+            [
+                "window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);",
+                "const OSStatus restored = SetMinimumFrameQP(session_, applied_min_qp_);",
+            ]
+        )
     assert_contains(
         updated,
-        [
-            "int64_t captured_timestamp = 0;",
-            "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
-            "frame.SetCapturedTimestamp(context.captured_timestamp);",
-        ],
+        expected_vt,
         path=path,
-        description="video_toolbox_encoder idle PTS clamp and real timestamp restoration",
+        description="video_toolbox_encoder idle PTS clamp, MinAllowedFrameQP guardrail, and real timestamp restoration",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (fps_field={fps_field})")
+    print(f"[OK] Patched {path} (fps_field={fps_field}, min_qp_guard={has_min_qp})")
     return path
 
 
