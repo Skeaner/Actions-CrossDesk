@@ -1151,10 +1151,14 @@ def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
 
 
 def patch_videotoolbox_encoder(src_dir: Path) -> Path:
-    """Patch 10: Clamp idle PTS gaps (<=167 ms), floor SetInputFrameRate (>=30), and restore limit_desktop_refresh_ on macOS."""
+    """Patch 10: Enable full-time BaseFrameQP closed-loop control, clamp idle PTS gaps (<=167 ms), and floor SetInputFrameRate (>=30) on macOS."""
     path = src_dir / "media/video/encode/video_toolbox/video_toolbox_encoder.mm"
     text, eol = read_text_preserve_eol(path)
     fps_field = "expected_fps_" if "expected_fps_" in text else "max_fps_"
+    has_base_frame_qp = (
+        "FrameQPOption(" in text
+        and "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe)" in text
+    )
 
     # 10a: Add captured_timestamp to FrameCallbackContext.
     ctx_pattern = (
@@ -1209,20 +1213,18 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not sm_match:
         raise PatchError(f"[{path}] Could not locate seq_ member in VideoToolboxEncoder::Impl.")
     sm_indent = sm_match.group("indent")
-    has_min_qp = "SetMinimumFrameQP(" in updated
-    min_qp_members = (
+    window_members = (
         f"\n{sm_indent}std::atomic<uint64_t> window_encoded_bytes_{{0}};\n"
-        f"{sm_indent}int64_t min_qp_window_start_ms_ = 0;\n"
-        f"{sm_indent}int applied_min_qp_ = 0;\n"
-        f"{sm_indent}bool min_qp_supported_ = true;"
-        if has_min_qp
+        f"{sm_indent}int64_t rate_window_start_ms_ = 0;\n"
+        f"{sm_indent}double last_window_bps_ = 0.0;"
+        if has_base_frame_qp
         else ""
     )
     seq_member_replacement = (
         f"{sm_indent}int seq_ = 0;\n"
         f"{sm_indent}int64_t last_capture_us_ = -1;\n"
         f"{sm_indent}int64_t encoder_pts_us_ = 0;"
-        f"{min_qp_members}"
+        f"{window_members}"
     )
     updated = replace_exact_once(
         updated,
@@ -1264,26 +1266,146 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     reset_match = re.search(reset_pattern, updated)
     if not reset_match:
         raise PatchError(f"[{path}] Could not locate VideoToolboxEncoder::Impl::ResetCodecState.")
-    min_qp_reset = (
+    window_reset = (
         "\n  window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
-        "  min_qp_window_start_ms_ = 0;\n"
-        "  applied_min_qp_ = 0;"
-        if has_min_qp
+        "  rate_window_start_ms_ = 0;\n"
+        "  last_window_bps_ = 0.0;"
+        if has_base_frame_qp
         else ""
     )
     reset_replacement = (
         f"{reset_match.group('head')}\n"
         "  last_capture_us_ = -1;\n"
         "  encoder_pts_us_ = 0;"
-        f"{min_qp_reset}"
+        f"{window_reset}"
     )
     updated = replace_exact_once(
         updated,
         reset_pattern,
         reset_replacement,
-        description="reset VideoToolbox clamped PTS state in ResetCodecState",
+        description="reset VideoToolbox clamped PTS and rate-window state in ResetCodecState",
         path=path,
     )
+
+    # 10d2: Enable Apple Silicon HEVC BaseFrameQP closed-loop control from frame 0 (no low-bitrate gate),
+    #       and combine 1-frame byte reaction with 250ms rolling bitrate integration + crisp QP floor (22..28).
+    if has_base_frame_qp:
+        reset_res_pattern = (
+            r"(?P<indent>[ \t]*)ResetCodecState\(\);\n"
+            r"[ \t]*resolution_snapshot_\.store\("
+        )
+        rr_match = re.search(reset_res_pattern, updated)
+        if not rr_match:
+            raise PatchError(f"[{path}] Could not locate ResetCodecState() call in ResetEncodeResolution.")
+        rr_indent = rr_match.group("indent")
+        reset_res_replacement = (
+            f"{rr_indent}ResetCodecState();\n"
+            f"{rr_indent}if (limit_desktop_refresh_ && low_latency_active_) {{\n"
+            f"{rr_indent}  frame_qp_option_ = FrameQPOption(session_);\n"
+            f"{rr_indent}  if (frame_qp_option_) {{\n"
+            f'{rr_indent}    LOG_INFO("VideoToolbox HEVC BaseFrameQP closed-loop enabled ({{}}x{{}}, bitrate_bps={{}})",\n'
+            f"{rr_indent}             width_, height_, average_bitrate_);\n"
+            f"{rr_indent}  }}\n"
+            f"{rr_indent}}}\n"
+            f"{rr_indent}resolution_snapshot_.store("
+        )
+        updated = replace_exact_once(
+            updated,
+            reset_res_pattern,
+            reset_res_replacement,
+            description="enable BaseFrameQP closed-loop from frame 0 in ResetEncodeResolution",
+            path=path,
+        )
+
+        next_qp_pattern = (
+            r"int VideoToolboxEncoder::Impl::NextFrameQp\(bool keyframe\) \{\n"
+            r"[\s\S]*?"
+            r"[ \t]*return frame_qp_;\n"
+            r"\}"
+        )
+        next_qp_replacement = (
+            "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe) {\n"
+            "  const auto bytes = static_cast<int64_t>(last_delta_bytes_.exchange(0));\n"
+            "  const auto now = clock_->CurrentTimeMs();\n"
+            "  const bool sparse = last_frame_qp_ms_ > 0 && now - last_frame_qp_ms_ >= 500;\n"
+            "  last_frame_qp_ms_ = now;\n"
+            "  // Update 250 ms rolling bitrate window to catch sustained scroll overshoot.\n"
+            "  bool window_overshoot_hard = false;\n"
+            "  bool window_overshoot_soft = false;\n"
+            "  if (rate_window_start_ms_ == 0) {\n"
+            "    rate_window_start_ms_ = now;\n"
+            "    window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
+            "  } else if (now - rate_window_start_ms_ >= 250) {\n"
+            "    const int64_t elapsed_ms = now - rate_window_start_ms_;\n"
+            "    const uint64_t window_bytes = window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
+            "    rate_window_start_ms_ = now;\n"
+            "    last_window_bps_ = static_cast<double>(window_bytes) * 8000.0 / static_cast<double>(elapsed_ms);\n"
+            "    if (average_bitrate_ > 0) {\n"
+            "      window_overshoot_hard = last_window_bps_ > static_cast<double>(average_bitrate_) * 1.30;\n"
+            "      window_overshoot_soft = last_window_bps_ > static_cast<double>(average_bitrate_) * 1.08;\n"
+            "    }\n"
+            "  }\n"
+            "  const int fps = sparse ? 12 : std::max(expected_fps_, std::min(30, max_fps_));\n"
+            "  const int64_t budget = std::max(1, average_bitrate_ / (8 * std::max(1, fps)));\n"
+            "  const auto pixels = std::max<int64_t>(1, int64_t(width_) * height_);\n"
+            "  // Keep desktop QP floor at 22..28 so static text stays crisp without triggering\n"
+            "  // a huge first-frame burst (as QP=14 did) when scrolling begins.\n"
+            "  const int floor = std::clamp(30 - int(2LL * average_bitrate_ / pixels), 22, 28);\n"
+            "  const bool window_allows_refine =\n"
+            "      average_bitrate_ <= 0 || last_window_bps_ <= static_cast<double>(average_bitrate_) * 0.90;\n"
+            "  if (keyframe || frame_qp_ <= 0) {\n"
+            "    frame_qp_ = RefreshQp();\n"
+            "    small_frames_ = 0;\n"
+            "  } else if (10 * bytes > 11 * budget || window_overshoot_hard || window_overshoot_soft) {\n"
+            "    int step = 0;\n"
+            "    if (10 * bytes > 11 * budget) {\n"
+            "      step = bytes > 4 * budget ? 6\n"
+            "           : bytes > 2 * budget ? 4\n"
+            "           : 2 * bytes > 3 * budget ? 2 : 1;\n"
+            "    }\n"
+            "    if (window_overshoot_hard) step = std::max(step, 4);\n"
+            "    else if (window_overshoot_soft) step = std::max(step, 2);\n"
+            "    frame_qp_ = std::min(51, frame_qp_ + step);\n"
+            "    small_frames_ = 0;\n"
+            "  } else if (bytes > 0) {\n"
+            "    if (10 * bytes >= 7 * budget || !window_allows_refine) {\n"
+            "      small_frames_ = 0;\n"
+            "    } else if (sparse || ++small_frames_ >= 2) {\n"
+            "      const int step = sparse ? 2 : 1;\n"
+            "      frame_qp_ = std::max(floor, frame_qp_ - step);\n"
+            "      small_frames_ = 0;\n"
+            "    }\n"
+            "  }\n"
+            "  return frame_qp_;\n"
+            "}"
+        )
+        updated = replace_exact_once(
+            updated,
+            next_qp_pattern,
+            next_qp_replacement,
+            description="upgrade NextFrameQp with 250ms rolling bitrate integration and QP 22..28 floor",
+            path=path,
+        )
+
+        narrow_pattern = (
+            r"(?P<indent>[ \t]*)const bool narrow = limit_desktop_refresh_ && low_latency_active_ &&\n"
+            r"[ \t]*average_bitrate_ > 0 && 8LL \* average_bitrate_ < 5LL \* width_ \* height_;"
+        )
+        n_match = re.search(narrow_pattern, updated)
+        if not n_match:
+            raise PatchError(f"[{path}] Could not locate VideoToolbox narrow BaseFrameQP gate.")
+        n_indent = n_match.group("indent")
+        narrow_replacement = (
+            f"{n_indent}// Keep BaseFrameQP closed-loop active across all desktop bitrates on Apple Silicon HEVC.\n"
+            f"{n_indent}const bool narrow = limit_desktop_refresh_ && low_latency_active_ && average_bitrate_ > 0;"
+        )
+        updated = replace_exact_once(
+            updated,
+            narrow_pattern,
+            narrow_replacement,
+            description="keep BaseFrameQP closed-loop enabled across all desktop bitrates",
+            path=path,
+        )
 
     # 10e: Clamp idle PTS gaps to 167 ms and pass explicit duration to VTCompressionSessionEncodeFrame,
     #      while keeping real CapturedTimestamp() in FrameCallbackContext (no CBR static filler bloat).
@@ -1427,70 +1549,8 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10h: Throttled dynamic MinAllowedFrameQP guardrail on macOS 13+ low-latency sessions
-    #      (bounds Apple Silicon HEVC scroll-start overshoot without CBR static padding or per-frame stalls).
-    if has_min_qp:
-        limited_pattern = (
-            r"(?P<indent>[ \t]*)// Hardware without per-frame control can still bound just this IDR\.\n"
-            r"[ \t]*const bool limited = costly && force_keyframe && !frame_qp_option_ &&\n"
-            r"[ \t]*low_latency_active_ && SetMinimumFrameQP\(session_, RefreshQp\(\)\) == noErr;"
-        )
-        lim_match = re.search(limited_pattern, updated)
-        if not lim_match:
-            raise PatchError(f"[{path}] Could not locate VideoToolbox SetMinimumFrameQP IDR block.")
-        lim_indent = lim_match.group("indent")
-        limited_replacement = (
-            f"{lim_indent}if (low_latency_active_ && !frame_qp_option_ && min_qp_supported_ && average_bitrate_ > 0) {{\n"
-            f"{lim_indent}  const int64_t now_ms = clock_->CurrentTimeMs();\n"
-            f"{lim_indent}  if (min_qp_window_start_ms_ == 0) {{\n"
-            f"{lim_indent}    min_qp_window_start_ms_ = now_ms;\n"
-            f"{lim_indent}    window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
-            f"{lim_indent}  }} else if (now_ms - min_qp_window_start_ms_ >= 250) {{\n"
-            f"{lim_indent}    const int64_t elapsed_ms = now_ms - min_qp_window_start_ms_;\n"
-            f"{lim_indent}    const uint64_t bytes = window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
-            f"{lim_indent}    min_qp_window_start_ms_ = now_ms;\n"
-            f"{lim_indent}    const double actual_bps = static_cast<double>(bytes) * 8000.0 / static_cast<double>(elapsed_ms);\n"
-            f"{lim_indent}    const double target_bps = static_cast<double>(average_bitrate_);\n"
-            f"{lim_indent}    int next_min_qp = applied_min_qp_;\n"
-            f"{lim_indent}    if (actual_bps > target_bps * 1.40) {{\n"
-            f"{lim_indent}      next_min_qp = applied_min_qp_ == 0 ? 28 : std::min(42, applied_min_qp_ + 5);\n"
-            f"{lim_indent}    }} else if (actual_bps > target_bps * 1.12) {{\n"
-            f"{lim_indent}      next_min_qp = applied_min_qp_ == 0 ? 26 : std::min(42, applied_min_qp_ + 2);\n"
-            f"{lim_indent}    }} else if (actual_bps < target_bps * 0.75 && applied_min_qp_ > 0) {{\n"
-            f"{lim_indent}      next_min_qp = applied_min_qp_ <= 24 ? 0 : applied_min_qp_ - 4;\n"
-            f"{lim_indent}    }}\n"
-            f"{lim_indent}    if (next_min_qp != applied_min_qp_) {{\n"
-            f"{lim_indent}      const OSStatus qp_status = SetMinimumFrameQP(session_, next_min_qp);\n"
-            f"{lim_indent}      if (qp_status == noErr) {{\n"
-            f"{lim_indent}        applied_min_qp_ = next_min_qp;\n"
-            f"{lim_indent}      }} else if (qp_status == kVTPropertyNotSupportedErr) {{\n"
-            f"{lim_indent}        min_qp_supported_ = false;\n"
-            f"{lim_indent}        applied_min_qp_ = 0;\n"
-            f"{lim_indent}      }}\n"
-            f"{lim_indent}    }}\n"
-            f"{lim_indent}  }}\n"
-            f"{lim_indent}}}\n"
-            f"{lim_indent}// Hardware without per-frame control can still bound just this IDR.\n"
-            f"{lim_indent}const bool limited = costly && force_keyframe && !frame_qp_option_ &&\n"
-            f"{lim_indent}    low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;"
-        )
-        updated = replace_exact_once(
-            updated,
-            limited_pattern,
-            limited_replacement,
-            description="add 250ms throttled MinAllowedFrameQP guardrail in VideoToolboxEncoder::Impl::Encode",
-            path=path,
-        )
-
-        restore_qp_pattern = r"const OSStatus restored = SetMinimumFrameQP\(session_, 0\);"
-        updated = replace_exact_once(
-            updated,
-            restore_qp_pattern,
-            "const OSStatus restored = SetMinimumFrameQP(session_, applied_min_qp_);",
-            description="preserve dynamic applied_min_qp_ after single-IDR RefreshQp restore",
-            path=path,
-        )
-
+    # 10h: Accumulate encoded frame bytes for NextFrameQp's 250ms rolling bitrate integrator.
+    if has_base_frame_qp:
         cb_bytes_pattern = (
             r"(?P<indent>[ \t]*)if \(context\.callback &&\n"
             r"[ \t]*context\.generation == session_generation_\.load\(\)\) \{"
@@ -1508,7 +1568,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
             updated,
             cb_bytes_pattern,
             cb_bytes_replacement,
-            description="accumulate encoded frame bytes for VideoToolbox MinAllowedFrameQP guardrail",
+            description="accumulate encoded frame bytes for VideoToolbox BaseFrameQP rolling window",
             path=path,
         )
 
@@ -1517,21 +1577,22 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
         "frame.SetCapturedTimestamp(context.captured_timestamp);",
     ]
-    if has_min_qp:
+    if has_base_frame_qp:
         expected_vt.extend(
             [
+                "VideoToolbox HEVC BaseFrameQP closed-loop enabled",
                 "window_encoded_bytes_.fetch_add(frame.Size(), std::memory_order_relaxed);",
-                "const OSStatus restored = SetMinimumFrameQP(session_, applied_min_qp_);",
+                "const int floor = std::clamp(30 - int(2LL * average_bitrate_ / pixels), 22, 28);",
             ]
         )
     assert_contains(
         updated,
         expected_vt,
         path=path,
-        description="video_toolbox_encoder idle PTS clamp, MinAllowedFrameQP guardrail, and real timestamp restoration",
+        description="video_toolbox_encoder BaseFrameQP closed-loop, idle PTS clamp, and real timestamp restoration",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (fps_field={fps_field}, min_qp_guard={has_min_qp})")
+    print(f"[OK] Patched {path} (fps_field={fps_field}, base_frame_qp={has_base_frame_qp})")
     return path
 
 

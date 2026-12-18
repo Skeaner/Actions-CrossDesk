@@ -279,8 +279,8 @@ jobs:
             echo ""
             echo "### 已生效的补丁（macOS）"
             echo "- **全路径锁定原生分辨率并按画面质量控码率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\` / \`desktop_startup.h\` / \`ice_transport_controller.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；封堵冷启动像素封顶、IDR 字节预算降分辨及编码耗时/带宽逐级降分辨；由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节目标与上限码率。"
-            echo "- **抑制 VideoToolbox 滚屏码率冲高**（\`video_toolbox_encoder.mm\`）：引入 250 ms 节流式 \`SetMinimumFrameQP\` 动态护栏（超发时按 \`26~42\` 压制瞬时脉冲，静止/回落自动归 \`0\` 恢复文字锐利，不开启会注入静止填充的严格 CBR），并将输入 PTS 静止跳变封顶为 \`167 ms\`、设置 \`SetInputFrameRate ≥ 30 fps\` 下限及恢复 \`limit_desktop_refresh_\`。"
-            echo "- **修复 macOS 静态桌面 46 fps 空转**（\`screen_capturer_sck_impl.mm\`）：过滤 \`ScreenCaptureKit\` 空 \`SCStreamFrameInfoDirtyRects\` 重复帧，交由既有 \`CheckCaptureHealth\` 1 fps 保活定时器接管静止期（与 Windows DXGI 行为一致）。"
+            echo "- **抑制 VideoToolbox 滚屏码率冲高**（\`video_toolbox_encoder.mm\`）：对 Apple Silicon HEVC 桌面流全程启用 \`BaseFrameQP\` 逐帧硬控闭环（单帧字节预算 + 250 ms 滚动码率积分，静态 QP 下限 \`22~28\`，不开启会注入静止填充的严格 CBR），并将输入 PTS 静止跳变封顶为 \`167 ms\`、设置 \`SetInputFrameRate ≥ 30 fps\` 下限。"
+            echo "- **修复 macOS 静态桌面 40 fps 空转**（\`screen_capturer_sck_impl.mm\`）：解析 \`SCStreamFrameInfoDirtyRects\` 并过滤空数组及 \`CGRectZero\`（\`CGRectIsEmpty\`）重复帧，交由既有 \`CheckCaptureHealth\` 1 fps 保活定时器接管静止期（与 Windows DXGI 行为一致）。"
             echo ""
             echo "### SHA-256 校验值"
             echo '```text'

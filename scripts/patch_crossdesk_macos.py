@@ -135,7 +135,8 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         path=path,
     )
 
-    # 3. Inspect SCStreamFrameInfoDirtyRects in didOutputSampleBuffer (treat nil conservatively as dirty).
+    # 3. Parse SCStreamFrameInfoDirtyRects entries via CGRectMakeWithDictionaryRepresentation / NSValue
+    #    and check !CGRectIsEmpty(rect) (catches both empty [] and [CGRectZero]), with 10s diagnostic log.
     call_pattern = (
         r"(?P<indent>[ \t]*)_capturer->OnNewCVPixelBuffer\(stream, CMSampleBufferGetImageBuffer\(sampleBuffer\)\);"
     )
@@ -146,7 +147,50 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
     call_replacement = (
         f"{c_indent}NSArray* dirty_rects = (__bridge NSArray*)CFDictionaryGetValue(\n"
         f"{c_indent}    attachment, (__bridge CFStringRef)SCStreamFrameInfoDirtyRects);\n"
-        f"{c_indent}const bool has_dirty_rects = (dirty_rects == nil) || ([dirty_rects count] > 0);\n"
+        f"{c_indent}bool has_dirty_rects = (dirty_rects == nil);\n"
+        f"{c_indent}CGRect sample_rect = CGRectZero;\n"
+        f"{c_indent}if (dirty_rects != nil) {{\n"
+        f"{c_indent}  for (id entry in dirty_rects) {{\n"
+        f"{c_indent}    CGRect rect = CGRectZero;\n"
+        f"{c_indent}    if (entry && CFGetTypeID((__bridge CFTypeRef)entry) == CFDictionaryGetTypeID() &&\n"
+        f"{c_indent}        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry, &rect)) {{\n"
+        f"{c_indent}      if (!CGRectIsEmpty(rect)) {{\n"
+        f"{c_indent}        has_dirty_rects = true;\n"
+        f"{c_indent}        sample_rect = rect;\n"
+        f"{c_indent}        break;\n"
+        f"{c_indent}      }}\n"
+        f"{c_indent}    }} else if ([entry isKindOfClass:[NSValue class]]) {{\n"
+        f"{c_indent}      rect = [((NSValue*)entry) rectValue];\n"
+        f"{c_indent}      if (!CGRectIsEmpty(rect)) {{\n"
+        f"{c_indent}        has_dirty_rects = true;\n"
+        f"{c_indent}        sample_rect = rect;\n"
+        f"{c_indent}        break;\n"
+        f"{c_indent}      }}\n"
+        f"{c_indent}    }} else {{\n"
+        f"{c_indent}      has_dirty_rects = true;\n"
+        f"{c_indent}      break;\n"
+        f"{c_indent}    }}\n"
+        f"{c_indent}  }}\n"
+        f"{c_indent}}}\n"
+        f"{c_indent}{{\n"
+        f"{c_indent}  static std::mutex s_dirty_log_mutex;\n"
+        f"{c_indent}  static auto s_last_dirty_log = std::chrono::steady_clock::now();\n"
+        f"{c_indent}  static uint64_t s_dirty_frames_window = 0;\n"
+        f"{c_indent}  static uint64_t s_idle_frames_window = 0;\n"
+        f"{c_indent}  std::lock_guard<std::mutex> log_lock(s_dirty_log_mutex);\n"
+        f"{c_indent}  if (has_dirty_rects) ++s_dirty_frames_window;\n"
+        f"{c_indent}  else ++s_idle_frames_window;\n"
+        f"{c_indent}  const auto dirty_now = std::chrono::steady_clock::now();\n"
+        f"{c_indent}  if (dirty_now - s_last_dirty_log >= std::chrono::seconds(10)) {{\n"
+        f'{c_indent}    LOG_INFO("SCK dirtyRects (10s): dirty={{}} skipped_idle={{}} nil={{}} count={{}} sample={{:.0f}}x{{:.0f}}",\n'
+        f"{c_indent}             s_dirty_frames_window, s_idle_frames_window, dirty_rects == nil,\n"
+        f"{c_indent}             dirty_rects ? static_cast<size_t>([dirty_rects count]) : 0U,\n"
+        f"{c_indent}             sample_rect.size.width, sample_rect.size.height);\n"
+        f"{c_indent}    s_dirty_frames_window = 0;\n"
+        f"{c_indent}    s_idle_frames_window = 0;\n"
+        f"{c_indent}    s_last_dirty_log = dirty_now;\n"
+        f"{c_indent}  }}\n"
+        f"{c_indent}}}\n"
         f"{c_indent}_capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer),\n"
         f"{c_indent}                              has_dirty_rects);"
     )
@@ -154,7 +198,7 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         updated,
         call_pattern,
         call_replacement,
-        description="read SCStreamFrameInfoDirtyRects in didOutputSampleBuffer",
+        description="parse SCStreamFrameInfoDirtyRects with CGRectIsEmpty in didOutputSampleBuffer",
         path=path,
     )
 
@@ -162,11 +206,12 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         updated,
         [
             "SCStreamFrameInfoDirtyRects",
-            "const bool has_dirty_rects = (dirty_rects == nil) || ([dirty_rects count] > 0);",
+            "CGRectMakeWithDictionaryRepresentation",
+            "!CGRectIsEmpty(rect)",
             "if (!has_dirty_rects && received_frame_ && idle_image_ &&",
         ],
         path=path,
-        description="macOS ScreenCaptureKit empty-dirtyRects idle frame filter",
+        description="macOS ScreenCaptureKit CGRectIsEmpty idle frame filter",
     )
     write_text_preserve_eol(path, updated, eol)
     print(f"[OK] Patched {path}")

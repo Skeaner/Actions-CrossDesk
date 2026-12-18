@@ -49,13 +49,13 @@
 9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`，旧版无 `ConfigureDesktopBuffer` 时自动跳过）
    - 将上游已用于 NVENC H.264/H.265 的 `167 ms` VBV 漏桶（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与 `≥30 fps` 输入帧率下限扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
 10. **抑制 macOS VideoToolbox 滚屏码率冲高**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
-    - 新增 250 ms 节流式 `SetMinimumFrameQP` 动态护栏闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：当 250 ms 窗口内实际码率冲超目标 `1.12x / 1.40x` 时动态抬高 `MinAllowedFrameQP`（`26~42`）硬按住硬件产出；静止/回落低于 `0.75x` 时自动归 `0` 恢复静态文字极致锐利；不支持该属性的老设备自动静默降级。
+    - 对 Apple Silicon HEVC 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP` 逐帧硬控闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：在 `NextFrameQp` 中结合「单帧字节预算」与「250 ms 滚动码率窗口」实时调节片级 QP，并将静态 QP 下限（`floor`）设为 `22~28`（兼顾文字清晰与防滚动首帧突爆）。
     - 引入独立单调编码时间轴，将传给 `VTCompressionSessionEncodeFrame` 的静止 PTS 间隔封顶为 `167 ms` 并显式传入帧时长，同时在 `FrameCallbackContext` 中保留真实 `captured_timestamp` 写回输出帧。
     - 为 `SetInputFrameRate` 增加 `≥30 fps` 下限（对齐 NVENC），并在 `v1.7.13-1` 的 `Balanced` 模式下恢复 `limit_desktop_refresh_`。
 
 ### CrossDesk macOS 采集端补丁（`scripts/patch_crossdesk_macos.py`）
 
-- **过滤 `ScreenCaptureKit` 静止空脏区帧**（`apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`）：在 `didOutputSampleBuffer` 读取 `SCStreamFrameInfoDirtyRects`，当其明确存在且为空数组（`[dirty_rects count] == 0`）且已完成首帧接收时跳过冗余重复帧，交由 CrossDesk 既有的 `CheckCaptureHealth` 1 fps 保活定时器维持静止画面，消除 macOS 静态桌面 46 fps 空转与漏桶排空问题（若系统省略 `dirtyRects` 键即 `nil` 时保守放行）。
+- **过滤 `ScreenCaptureKit` 静止空脏区帧**（`apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`）：在 `didOutputSampleBuffer` 使用 `CGRectMakeWithDictionaryRepresentation` 解析 `SCStreamFrameInfoDirtyRects` 并逐项检查 `!CGRectIsEmpty(rect)`（同时识别空数组与 `CGRectZero`），在静止无脏区且已完成首帧接收时跳过冗余重复帧，交由 CrossDesk 既有的 `CheckCaptureHealth` 1 fps 保活定时器维持静止画面，并附带每 10 秒限频统计日志（若系统省略 `dirtyRects` 键即 `nil` 时保守放行）。
 
 ---
 

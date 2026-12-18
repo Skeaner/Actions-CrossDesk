@@ -107,17 +107,18 @@
 - **修改**：在 `InitBackend` / `ReconfigureRate` 对所有 `ScreenContent` 编码器应用 `ConfigureDesktopBuffer`（167 ms VBV），并将 `SupportsInputFrameRateUpdates` / `PrefersAdmissionFrameRate` / `SetInputFrameRate`（≥30 fps）扩展到 AV1，同时保持 `0..51` `maxQP` 仅限 H.264/H.265。
 
 ### 补丁 10：`src/media/video/encode/video_toolbox/video_toolbox_encoder.mm`
-- **目的**：消除 macOS VideoToolbox 桌面滚屏码率冲高与空桶脉冲（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
+- **目的**：彻底压制 Apple Silicon macOS VideoToolbox HEVC 滚屏码率冲高（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
 - **修改**：
-  - 新增 250 ms 节流式 `SetMinimumFrameQP` 动态护栏闭环（通过回调无锁原子字节统计，超发 `1.12x / 1.40x` 时将 `MinAllowedFrameQP` 抬升至 `26~42`，回落 `<0.75x` 自动归 `0`；节流 250 ms 避免 Apple Silicon 逐帧改 session 属性导致流水线卡顿；不支持该属性时静默降级）；
+  - 在 `ResetEncodeResolution` 中对 `hevc_ + low_latency` 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP`（并解除 `narrow` 极低码率门控，避免 `MinAllowedFrameQP` / `DataRateLimits` 被 Apple 低延迟固件忽略）；
+  - 升级 `NextFrameQp`：融合单帧 `last_delta_bytes_`（16 ms 级即时反应）与 250 ms 滚动字节窗口 `window_encoded_bytes_`（防持续滚屏漂移），将静态 QP 下限 `floor` 从 `14` 调整为 `22..28` 防止首帧滚动爆码率；
   - `FrameCallbackContext` 保存真实 `captured_timestamp` 并在 `HandleEncodedSampleBuffer` 写回输出帧；
   - 引入单调编码时间轴 `encoder_pts_us_`，将相邻帧间隔封顶为 `167 ms` 并显式传入 `frame_duration` 给 `VTCompressionSessionEncodeFrame`；
   - `SetInputFrameRate` 增加 `std::min(30, max_fps_)` 下限（对齐 NVENC）；
   - 移除 `limit_desktop_refresh_` 对 `MaintainResolution` 的过时门控，使其在 `v1.7.13-1` 的 `Balanced` 模式下恢复生效。
 
 ### 补丁 11（独立脚本 `scripts/patch_crossdesk_macos.py`）：`crossdesk/apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`
-- **目的**：修复 macOS 静态桌面显示帧率一直维持 ~46 fps 空转的问题（与 Windows DXGI 1 fps 静态行为对齐）。
-- **修改**：在 `didOutputSampleBuffer` 检查 `SCStreamFrameInfoDirtyRects`，当其明确存在且为空数组（`[dirty_rects count] == 0`）且已收到首帧且非挂起恢复时在 `OnNewCVPixelBuffer` 中直接跳过重复帧，交由既有的 `CheckCaptureHealth` 1 fps 保活定时器发送 `idle_image_`（若 `dirty_rects == nil` 保守放行）。
+- **目的**：修复 macOS 静态桌面显示帧率一直维持 ~40 fps 空转的问题（与 Windows DXGI 1 fps 静态行为对齐）。
+- **修改**：在 `didOutputSampleBuffer` 使用 `CGRectMakeWithDictionaryRepresentation` 解析 `SCStreamFrameInfoDirtyRects` 并检查 `!CGRectIsEmpty(rect)`（同时识别空数组与 `CGRectZero`），在无非空脏区且已收到首帧且非挂起恢复时在 `OnNewCVPixelBuffer` 直接跳过重复帧，交由既有的 `CheckCaptureHealth` 1 fps 保活定时器发送 `idle_image_`（附 10 秒限频诊断日志；若 `dirty_rects == nil` 保守放行）。
 
 ### 当前客户端「画面质量」实效对照表（60fps，30fps 自动减半，全程原生分辨率）
 
@@ -144,7 +145,7 @@
 6. **「静止→滚动」首秒码率冲高回落的三端关键知识点**：
    - `AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE` 在 AMF SDK 中是**静态属性**（`Init()` 后不可改），需在 `Configure()` 设小（~200 ms）并配合动态属性 `AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE` 在 `SetTargetBitrate()` 同步收紧；
    - `AmfVideoEncoder` 上游漏写 `PrefersAdmissionFrameRate() = true`，会导致静止 1 fps 期间把 AMF 帧率改成 1 fps；
-   - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），且不可逐帧（60 fps）调用 `VTSessionSetProperty(MinAllowedFrameQP)` 以免触发 Apple Silicon 流水线阻塞；应采用 250 ms 节流滞回护栏 + 167 ms PTS 封顶 + `ScreenCaptureKit` 空 `dirtyRects` 去重；
+   - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），且 Apple Silicon `EnableLowLatencyRateControl` 会忽略 `DataRateLimits` 与 `MinAllowedFrameQP`；必须使用 `kVTEncodeFrameOptionKey_BaseFrameQP` 逐帧硬控闭环（`floor 22..28` + 250 ms 滚动窗口），并解析 `SCStreamFrameInfoDirtyRects` 的 `CGRectIsEmpty` 过滤 `CGRectZero` 静止帧；
    - **NVENC AV1** 的 QP 范围是 `0..255` 而非 `0..51`，扩展桌面 VBV / 帧率下限时切勿把 H.264/H.265 的 `maxQP=45/46` 套到 AV1。
 7. **上游演进导致 `patch_minirtc.py` 报错时的标准排查流程**：
    - 拉取报错日志中显示的 `CROSSDESK_REF` 与 `MINIRTC_REF` 到临时目录，对照 `scripts/patch_minirtc.py` 对应函数的正则锚点检查上游源码改动；
