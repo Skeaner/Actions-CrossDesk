@@ -131,7 +131,7 @@ jobs:
             echo "### 产物说明"
             echo "- \`${WIN_SETUP}\`：Windows x64 安装版（含系统服务、无人值守、虚拟显示驱动与 VB-CABLE）"
             echo "- \`${WIN_PORTABLE}\`：Windows x64 免安装便携版（解压即用）"
-            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS 14+) 安装包（ad-hoc 签名，未公证）"
+            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS 13+) 安装包（ad-hoc 签名，未公证）"
             echo "- \`SHA256SUMS.txt\`：全平台产物 SHA-256 校验值"
             echo ""
             echo "### macOS 安装提示（未公证 ad-hoc 签名）"

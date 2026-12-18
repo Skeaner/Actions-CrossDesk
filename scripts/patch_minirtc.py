@@ -149,19 +149,12 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
 
     # 2a: Raise CODECAPI_AVEncCommonQualityVsSpeed to 60 in ScreenContent mode
     #     and guard applied_tuning before dereferencing.
+    #     Match the Quick Sync block generically so upstream tuning changes
+    #     (e.g. 100/75 -> 70/50) or enum naming changes do not break patching.
     qvs_pattern = (
         r"(?P<indent>[ \t]*)ULONG quality_vs_speed = 0;\n"
         r"(?P<qsv_block>[ \t]*if \(applied_tuning && quick_sync_desktop_\) \{\n"
-        r"[ \t]*switch \(config_\.video_degradation_preference\) \{\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?MaintainResolution:\n"
-        r"[ \t]*quality_vs_speed = 100;\n"
-        r"[ \t]*break;\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?Balanced:\n"
-        r"[ \t]*quality_vs_speed = codec_ == VideoCodecType::H265 \? 75 : 50;\n"
-        r"[ \t]*break;\n"
-        r"[ \t]*case MiniRtcVideoDegradationPreference(?:::)?MaintainFrameRate:\n"
-        r"[ \t]*break;\n"
-        r"[ \t]*\}\n"
+        r"(?:.*?\n)*?"
         r"[ \t]*\})\n"
         r"[ \t]*const auto set_quality_vs_speed = \[&\] \{\n"
         r"[ \t]*const HRESULT result = SetUint\(api_\.Get\(\), CODECAPI_AVEncCommonQualityVsSpeed,\n"

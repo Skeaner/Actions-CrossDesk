@@ -60,7 +60,6 @@ jobs:
     runs-on: macos-26
     env:
       XMAKE_MIN_VERSION: "3.1.1"
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
       CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
       MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
       UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
@@ -82,15 +81,6 @@ jobs:
 
       - name: Checkout patch repository
         uses: actions/checkout@v4
-
-      - name: Cache Xmake dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.xmake/packages
-          key: "${{ runner.os }}-xmake-deps-arm64-macos26-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
-          restore-keys: |
-            ${{ runner.os }}-xmake-deps-arm64-macos26-${{ env.CROSSDESK_REF }}-
-            ${{ runner.os }}-xmake-deps-arm64-macos26-
 
       - name: Setup Xmake
         uses: xmake-io/github-action-setup-xmake@v1
@@ -129,10 +119,24 @@ jobs:
 
           CROSSDESK_HEAD="$(git -C crossdesk rev-parse HEAD)"
           MINIRTC_HEAD="$(git -C "${MINIRTC_DIR}" rev-parse HEAD)"
+          MACOS_MIN_VER="$(sed -n 's/^MACOS_MIN_VERSION="\([^"]*\)"/\1/p' crossdesk/apps/desktop/scripts/macos/pkg_arm64.sh | head -n 1)"
+          MACOS_MIN_VER="${MACOS_MIN_VER:-13.0}"
+
           echo "CROSSDESK_HEAD=${CROSSDESK_HEAD}" >> "$GITHUB_ENV"
           echo "MINIRTC_HEAD=${MINIRTC_HEAD}" >> "$GITHUB_ENV"
-          echo "CrossDesk HEAD: ${CROSSDESK_HEAD}"
-          echo "MiniRTC   HEAD: ${MINIRTC_HEAD}"
+          echo "MACOSX_DEPLOYMENT_TARGET=${MACOS_MIN_VER}" >> "$GITHUB_ENV"
+          echo "CrossDesk HEAD          : ${CROSSDESK_HEAD}"
+          echo "MiniRTC   HEAD          : ${MINIRTC_HEAD}"
+          echo "MACOSX_DEPLOYMENT_TARGET: ${MACOS_MIN_VER}"
+
+      - name: Cache Xmake dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: "${{ runner.os }}-xmake-deps-arm64-macos26-min${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.CROSSDESK_REF }}-${{ env.MINIRTC_REF }}-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-arm64-macos26-min${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.CROSSDESK_REF }}-
+            ${{ runner.os }}-xmake-deps-arm64-macos26-min${{ env.MACOSX_DEPLOYMENT_TARGET }}-
 
       - name: Apply MiniRTC patches
         shell: bash
@@ -249,7 +253,7 @@ jobs:
             echo "## CrossDesk macOS arm64 (Bitrate & Native-Res Fix)"
             echo ""
             echo "### 产物说明"
-            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS 14+) 安装包（ad-hoc 签名，未公证）"
+            echo "- \`${MACOS_PKG}\`：macOS Apple Silicon (arm64, macOS ${MACOSX_DEPLOYMENT_TARGET}+) 安装包（ad-hoc 签名，未公证）"
             echo "- \`SHA256SUMS-macos-arm64.txt\`：SHA-256 校验值文件"
             echo ""
             echo "### macOS 安装提示（无 Apple Developer ID 公证）"

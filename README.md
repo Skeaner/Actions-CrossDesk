@@ -68,7 +68,7 @@
 
 - **`CrossDesk-windows-x64-amf-fix-setup.exe`**：Windows x64 安装版（包含系统服务、开机自启无人值守支持、Amyuni 虚拟显示驱动与 VB-CABLE 虚拟声卡驱动）。
 - **`CrossDesk-windows-x64-amf-fix-portable.zip`**：Windows x64 免安装便携版（解压即用，配置和数据保存在程序同级目录）。
-- **`CrossDesk-macos-arm64-amf-fix.pkg`**：macOS Apple Silicon (`arm64`, macOS 14+) 安装包（内置虚拟麦克风驱动，采用 ad-hoc 签名未公证）。
+- **`CrossDesk-macos-arm64-amf-fix.pkg`**：macOS Apple Silicon (`arm64`, macOS 13+) 安装包（内置虚拟麦克风驱动，采用 ad-hoc 签名未公证）。
 - **`SHA256SUMS.txt`**：上述全部文件的 SHA-256 校验值。
 
 > **macOS 安装提示（无 Apple Developer ID 证书公证）**：
