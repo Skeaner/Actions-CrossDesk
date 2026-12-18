@@ -23,15 +23,16 @@
 
 ## 补丁说明（`scripts/patch_minirtc.py`）
 
-构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 7 个核心文件执行精确锚点替换并打印 `git diff`（同时兼容新旧 MiniRTC 枚举命名与文件路径；若任意必选锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
+构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 10 个核心文件执行精确锚点替换并打印 `git diff`（同时兼容新旧 MiniRTC 枚举命名与文件路径；若任意必选锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
 
 1. **阻止桌面静止 1 秒后回退到 WMF 编码器**（`media/video/encode/wmf/windows_capture_encoder.cpp`）
    - 在 `ScreenContent` 或原生 AMD AMF 模式下跳过 1 秒无新 D3D11 NV12 采集纹理触发的 `RestoreDefault` 回退，保持零拷贝 `AMD AMF (H.265)` 编码器持续工作。
 2. **修复兜底 WMF `AMDh265Encoder` 画质与低码率锁死**（`media/video/encode/wmf/wmf_video_encoder.cpp`）
    - 在 `ScreenContent` 模式下将 `CODECAPI_AVEncCommonQualityVsSpeed` 从默认 `0` 提升到 `60`（兼容保留 Intel Quick Sync 既有分支及空指针防护）。
    - 当检测到 MFT 不支持动态修改码率或缓冲（`IsModifiable != S_OK` / `writes_enabled=false` / `dynamic_capability` 不可用）时，为初始目标码率 `initial_bps` 设置 `6 Mbps` 保底下限（受 `max_bitrate` 约束），避免被锁死在 500~850 kbps。
-3. **优化原生 AMD AMF HEVC 静态画质与码率硬上限**（`media/video/encode/amf/amf_video_encoder.cpp`）
-   - 在 `H.265 + ScreenContent` 模式下优先使用 `LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR），将动态 `PEAK_BITRATE` 收紧至 `1.2x`（且受 `max_bitrate` 约束），配置 1 秒 `VBV_BUFFER_SIZE` 并开启 `ENFORCE_HRD`（仅在 VBR_LAT 下），关闭 `ENABLE_VBAQ`。
+3. **优化原生 AMD AMF HEVC 静态画质、码率硬上限与防静止首秒突发**（`media/video/encode/amf/amf_video_encoder.cpp`）
+   - 在 `H.265 + ScreenContent` 模式下优先使用 `LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR），将动态 `PEAK_BITRATE` 收紧至 `1.05x`（受 `max_bitrate` 约束），静态 `VBV_BUFFER_SIZE` 收紧至约 `200 ms`（`bitrate / 5`），增加动态单帧上限 `AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE`（`Configure` 与 `SetTargetBitrate` 同步更新），开启 `ENFORCE_HRD`（仅在 VBR_LAT 下）并关闭 `ENABLE_VBAQ`。
+   - 补齐 `PrefersAdmissionFrameRate() = true` 并在 `SetInputFrameRate` 施加 `≥30 fps` 桌面下限，防止静止 1 fps 把 AMF 编码帧率压至 1 fps 引发滚动首秒爆码率。
    - 新增 `ApplyHevcScreenQp`：在初始化及每次动态调码率（`SetTargetBitrate`）时按实际码率像素密度自动切换 `MAX_QP_I / MAX_QP_P`（高密度 `32/35`、中密度 `34/40`、低密度 `36/45`），既保持高画质静态锐利，又防止中/低画质下固定 QP 顶穿目标码率。
 4. **下调高分辨率码率上限 & 禁止画面质量降分辨率**（`media/resolution_adapter/video_bitrate.cpp` 或旧版 `api/screen_bitrate.h`）
    - 将 60fps 桌面基准码率上限从原版 `720p=10M / 1080p=20M / 2K=40M / 4K=64M` 调整为 **`720p=6M / 1080p=12M / 2K=24M / 4K=48M`**（推荐值 `4.8M / 9.6M / 19.2M / 38.4M`），并锁定 `MaxPixels` 始终返回完整原生分辨率。
@@ -42,6 +43,13 @@
    - 禁用 `DesktopStartup::InitialLimit` 与 `DesktopStartup::StepDown` 在 300 kbps 冷启动、中继路径或高 RTT 下强行压至 `270p/360p/540p` 的逻辑。
 7. **禁用 IDR 字节预算降分辨率**（`transport/ice_transport_controller.cpp`）
    - 将 `UsesKeyframeSizeBudget` 固定返回 `false`，避免 2K/4K 静态文字关键帧超出单帧字节预算后被强制缩小分辨率重编。
+8. **封顶 Windows AMF / WMF 静止 PTS 跳变**（`media/video/encode/encoder_input_timing.h`）
+   - 将 `EncoderSampleClock::Next()` 相邻帧 PTS 跳变上限封顶为 `167 ms`（输出帧保留原始 `CapturedTimestamp()`），防止桌面静置数秒后排空硬件 VBV 桶导致滚动首秒突发冲高。
+9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`，旧版无 `ConfigureDesktopBuffer` 时自动跳过）
+   - 将上游已用于 NVENC H.264/H.265 的 `167 ms` VBV 漏桶（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与 `≥30 fps` 输入帧率下限扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
+10. **抑制 macOS VideoToolbox 静止→滚动首秒码率脉冲**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
+    - 引入独立单调编码时间轴，将传给 `VTCompressionSessionEncodeFrame` 的静止 PTS 间隔封顶为 `167 ms` 并显式传入帧时长，同时在 `FrameCallbackContext` 中保留真实 `captured_timestamp` 写回输出帧（不开启会注入静止填充字节的严格 `ConstantBitRate`）。
+    - 为 `SetInputFrameRate` 增加 `≥30 fps` 下限（对齐 NVENC），并在 `v1.7.13-1` 的 `Balanced` 模式下恢复 `limit_desktop_refresh_`。
 
 ---
 

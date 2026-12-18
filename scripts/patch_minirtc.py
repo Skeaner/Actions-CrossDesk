@@ -262,13 +262,19 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
 
 
 def patch_amf_video_encoder(src_dir: Path) -> Path:
-    """Patch 3: Enforce AMF HEVC bitrate cap via VBV/HRD + adaptive QP while keeping static screens sharp."""
+    """Patch 3: Enforce AMF HEVC bitrate cap via 200ms VBV + dynamic MAX_AU_SIZE + adaptive QP + admission FPS."""
     path = src_dir / "media/video/encode/amf/amf_video_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
     screen_content_enum = detect_screen_content_enum(text, path)
 
-    # 3a: Keep AMF HEVC peak bitrate (1.2x cap) and density-based MAX_QP_I/P
-    #     synchronized on live SetTargetBitrate updates (High/Medium/Low quality switches).
+    media_codec_h = src_dir / "media/media_codec.h"
+    has_prefers_admission_fps = (
+        media_codec_h.is_file()
+        and "PrefersAdmissionFrameRate" in media_codec_h.read_text(encoding="utf-8", errors="replace")
+    )
+
+    # 3a: Keep AMF HEVC peak bitrate (1.05x cap), dynamic MAX_AU_SIZE (200ms),
+    #     and density-based MAX_QP_I/P synchronized on live SetTargetBitrate updates.
     set_bitrate_pattern = (
         r"(?P<indent>[ \t]*)int SetTargetBitrate\(int bitrate\) override \{\n"
         r"[ \t]*if \(bitrate <= 0\) return -1;\n"
@@ -295,7 +301,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{sb_indent}  const bool hevc_screen_content =\n"
         f"{sb_indent}      codec_ == VideoCodecType::H265 &&\n"
         f"{sb_indent}      config_.video_content_type == {screen_content_enum};\n"
-        f"{sb_indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 120 / 100;\n"
+        f"{sb_indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 105 / 100;\n"
         f"{sb_indent}  const int peak_bitrate = static_cast<int>(\n"
         f"{sb_indent}      config_.max_bitrate > 0\n"
         f"{sb_indent}          ? std::max<int64_t>(bitrate, std::min<int64_t>(raw_peak, static_cast<int64_t>(config_.max_bitrate)))\n"
@@ -309,6 +315,8 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{sb_indent}    if (bitrate <= config_.init_bitrate) {{\n"
         f"{sb_indent}      component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
         f"{sb_indent}    }}\n"
+        f"{sb_indent}    const int64_t max_au_bits = std::clamp<int64_t>(bitrate / 5, 400'000, 10'000'000);\n"
+        f"{sb_indent}    component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE, amf_int64(max_au_bits));\n"
         f"{sb_indent}    if (size_.first > 0 && size_.second > 0) {{\n"
         f"{sb_indent}      ApplyHevcScreenQp(component_, bitrate, size_.first, size_.second);\n"
         f"{sb_indent}    }}\n"
@@ -321,7 +329,48 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         text,
         set_bitrate_pattern,
         set_bitrate_replacement,
-        description="keep AMF HEVC peak bitrate and dynamic QP synchronized on SetTargetBitrate",
+        description="keep AMF HEVC peak bitrate, MAX_AU_SIZE, and dynamic QP synchronized on SetTargetBitrate",
+        path=path,
+    )
+
+    # 3a2: Prevent static 1 fps idle measurement from dropping AMF's rate-control FPS
+    #      (which gave each frame 1 full second of bits when scrolling resumed).
+    input_fps_pattern = (
+        r"(?P<indent>[ \t]*)int SetInputFrameRate\(int fps\) override \{\n"
+        r"[ \t]*if \(fps <= 0 \|\| fps > 240\) return -1;\n"
+        r"[ \t]*std::lock_guard lock\(mutex_\);\n"
+        r"[ \t]*return ChangeFrameRate\(fps\);\n"
+        r"[ \t]*\}\n\n"
+        r"[ \t]*bool SupportsInputFrameRateUpdates\(\) const override \{ return true; \}"
+    )
+    ifps_match = re.search(input_fps_pattern, updated)
+    if not ifps_match:
+        raise PatchError(
+            f"[{path}] Could not locate AmfVideoEncoder::SetInputFrameRate / SupportsInputFrameRateUpdates."
+        )
+    ifps_indent = ifps_match.group("indent")
+    prefers_line = (
+        f"\n{ifps_indent}bool PrefersAdmissionFrameRate() const override {{ return true; }}"
+        if has_prefers_admission_fps
+        else ""
+    )
+    input_fps_replacement = (
+        f"{ifps_indent}int SetInputFrameRate(int fps) override {{\n"
+        f"{ifps_indent}  if (fps <= 0 || fps > 240) return -1;\n"
+        f"{ifps_indent}  std::lock_guard lock(mutex_);\n"
+        f"{ifps_indent}  if (config_.video_content_type == {screen_content_enum}) {{\n"
+        f"{ifps_indent}    fps = std::max(std::min(30, config_.max_frame_rate), fps);\n"
+        f"{ifps_indent}  }}\n"
+        f"{ifps_indent}  return ChangeFrameRate(fps);\n"
+        f"{ifps_indent}}}\n\n"
+        f"{ifps_indent}bool SupportsInputFrameRateUpdates() const override {{ return true; }}"
+        f"{prefers_line}"
+    )
+    updated = replace_exact_once(
+        updated,
+        input_fps_pattern,
+        input_fps_replacement,
+        description="enable PrefersAdmissionFrameRate and 30fps ScreenContent floor on AMF",
         path=path,
     )
 
@@ -362,8 +411,8 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 3c: Configure LATENCY_CONSTRAINED_VBR, 1.2x peak cap, 1s VBV buffer + ENFORCE_HRD,
-    #     bitrate-density MaxQP, and disable VBAQ for HEVC ScreenContent.
+    # 3c: Configure LATENCY_CONSTRAINED_VBR, 1.05x peak cap, ~200ms static VBV + dynamic MAX_AU_SIZE
+    #     + ENFORCE_HRD, bitrate-density MaxQP, and disable VBAQ for HEVC ScreenContent.
     configure_pattern = (
         r"(?P<indent>[ \t]*)if \(!SetProperty\(component, properties_\.profile, properties_\.profile_value\) \|\|\n"
         r"[ \t]*!SetProperty\(component, properties_\.rate_control, properties_\.cbr\) \|\|\n"
@@ -406,15 +455,17 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{indent}if (config_.video_content_type == {screen_content_enum})\n"
         f"{indent}  SetProperty(component, properties_.filler_data, false);\n"
         f"{indent}if (hevc_screen_content) {{\n"
-        f"{indent}  // Enforce bitrate ceiling via 1s VBV + HRD in VBR_LAT while keeping static desktop sharp.\n"
-        f"{indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 120 / 100;\n"
+        f"{indent}  // Tight ~200ms VBV + dynamic MAX_AU_SIZE + HRD curbs idle-to-scroll bursts while keeping static text sharp.\n"
+        f"{indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 105 / 100;\n"
         f"{indent}  const int peak_bitrate = static_cast<int>(\n"
         f"{indent}      config_.max_bitrate > 0\n"
         f"{indent}          ? std::max<int64_t>(bitrate, std::min<int64_t>(raw_peak, static_cast<int64_t>(config_.max_bitrate)))\n"
         f"{indent}          : raw_peak);\n"
-        f"{indent}  const int64_t vbv_bits = std::clamp<int64_t>(bitrate, 2'000'000, 48'000'000);\n"
+        f"{indent}  const int64_t vbv_bits = std::clamp<int64_t>(bitrate / 5, 500'000, 10'000'000);\n"
+        f"{indent}  const int64_t max_au_bits = std::clamp<int64_t>(bitrate / 5, 400'000, 10'000'000);\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, amf_int64(vbv_bits));\n"
+        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE, amf_int64(max_au_bits));\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false);\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat);\n"
         f"{indent}  ApplyHevcScreenQp(component, bitrate, width, height);\n"
@@ -424,26 +475,30 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         updated,
         configure_pattern,
         configure_replacement,
-        description="optimize AMF HEVC ScreenContent rate control, VBV/HRD cap, dynamic MaxQP, and VBAQ",
+        description="optimize AMF HEVC ScreenContent rate control, 200ms VBV, MAX_AU_SIZE, HRD, dynamic MaxQP, and VBAQ",
         path=path,
     )
 
+    expected_amf = [
+        f"config_.video_content_type == {screen_content_enum}",
+        "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
+        "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
+        "AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE",
+        "AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE",
+        "AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false",
+        "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat",
+        "ApplyHevcScreenQp(component, bitrate, width, height);",
+    ]
+    if has_prefers_admission_fps:
+        expected_amf.append("bool PrefersAdmissionFrameRate() const override { return true; }")
     assert_contains(
         updated,
-        [
-            f"config_.video_content_type == {screen_content_enum}",
-            "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
-            "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
-            "AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE",
-            "AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false",
-            "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat",
-            "ApplyHevcScreenQp(component, bitrate, width, height);",
-        ],
+        expected_amf,
         path=path,
         description="amf_video_encoder HEVC ScreenContent tuning",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    print(f"[OK] Patched {path} (enum={screen_content_enum}, prefers_admission_fps={has_prefers_admission_fps})")
     return path
 
 
@@ -921,6 +976,454 @@ def patch_ice_transport_controller(src_dir: Path) -> Path:
     return path
 
 
+def patch_encoder_sample_clock(src_dir: Path) -> Path | None:
+    """Patch 8: Clamp multi-second idle PTS gaps in EncoderSampleClock (AMD AMF & WMF) to 167 ms."""
+    path = src_dir / "media/video/encode/encoder_input_timing.h"
+    if not path.is_file():
+        print(f"[INFO] Skipping {path} (not present in this MiniRTC revision)")
+        return None
+
+    text, eol = read_text_preserve_eol(path)
+    if "class EncoderSampleClock" not in text:
+        print(f"[INFO] Skipping {path} (EncoderSampleClock not present)")
+        return None
+
+    pattern = (
+        r"(?P<indent>[ \t]*)time_100ns_ \+=\n"
+        r"[ \t]*has_capture == last_had_capture_ && source_us > \*last_source_us_\n"
+        r"[ \t]*\? \(source_us - \*last_source_us_\) \* 10\n"
+        r"[ \t]*: last_duration_100ns_;"
+    )
+    match = re.search(pattern, text)
+    if not match:
+        raise PatchError(
+            f"[{path}] Could not locate EncoderSampleClock::Next time_100ns_ advance block."
+        )
+    indent = match.group("indent")
+    replacement = (
+        f"{indent}// Clamp multi-second static-desktop PTS gaps to 167 ms so AMF/WMF\n"
+        f"{indent}// hardware rate controllers do not drain their VBV bucket and burst on scroll.\n"
+        f"{indent}const int64_t delta_100ns =\n"
+        f"{indent}    has_capture == last_had_capture_ && source_us > *last_source_us_\n"
+        f"{indent}        ? std::min<int64_t>(source_us - *last_source_us_, 167'000) * 10\n"
+        f"{indent}        : last_duration_100ns_;\n"
+        f"{indent}time_100ns_ += std::max<int64_t>(10'000, delta_100ns);"
+    )
+    updated = replace_exact_once(
+        text,
+        pattern,
+        replacement,
+        description="clamp idle PTS gap in EncoderSampleClock::Next to 167 ms",
+        path=path,
+    )
+    assert_contains(
+        updated,
+        ["167'000", "time_100ns_ += std::max<int64_t>(10'000, delta_100ns);"],
+        path=path,
+        description="encoder_input_timing idle PTS gap clamp",
+    )
+    write_text_preserve_eol(path, updated, eol)
+    print(f"[OK] Patched {path}")
+    return path
+
+
+def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
+    """Patch 9: Extend 167ms VBV + PrefersAdmissionFrameRate + 30fps floor to NVENC AV1 ScreenContent."""
+    path = src_dir / "media/video/encode/nvcodec/nvidia_video_encoder.cpp"
+    if not path.is_file():
+        print(f"[INFO] Skipping {path} (not present in this MiniRTC revision)")
+        return None
+
+    text, eol = read_text_preserve_eol(path)
+    if "ConfigureDesktopBuffer" not in text or "UsesDesktopFrameBudget" not in text:
+        print(f"[INFO] Skipping {path} (ConfigureDesktopBuffer not present in this older MiniRTC revision)")
+        return None
+
+    screen_content_enum = detect_screen_content_enum(text, path)
+
+    # 9a: Apply ConfigureDesktopBuffer (167ms VBV) to all ScreenContent codecs (including AV1) in InitBackend,
+    #     while keeping H.264/H.265 0..51 maxQP strictly gated by UsesDesktopFrameBudget().
+    init_buf_pattern = (
+        r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
+        r"(?P<body>(?:[ \t]*//.*\n)*"
+        r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpIntra = codec_ == VideoCodecType::H264 \? 44 : 45;\n"
+        r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpInterP = max_delta_qp_;\n"
+        r"[ \t]*ConfigureDesktopBuffer\(encodeConfig\.rcParams\);\n)"
+        r"[ \t]*\}"
+    )
+    ib_match = re.search(init_buf_pattern, text)
+    if not ib_match:
+        raise PatchError(
+            f"[{path}] Could not locate InitBackend UsesDesktopFrameBudget / ConfigureDesktopBuffer block."
+        )
+    indent = ib_match.group("indent")
+    init_buf_replacement = (
+        f"{indent}if (UsesDesktopFrameBudget()) {{\n"
+        f"{ib_match.group('body')}"
+        f"{indent}}} else if (desktop) {{\n"
+        f"{indent}  // Also bound NVENC AV1 desktop VBV (~167 ms) without touching AV1's 0..255 QP range.\n"
+        f"{indent}  ConfigureDesktopBuffer(encodeConfig.rcParams);\n"
+        f"{indent}}}"
+    )
+    updated = replace_exact_once(
+        text,
+        init_buf_pattern,
+        init_buf_replacement,
+        description="apply 167ms desktop VBV buffer to NVENC AV1 ScreenContent in InitBackend",
+        path=path,
+    )
+
+    # 9b: Apply ConfigureDesktopBuffer to all ScreenContent codecs in ReconfigureRate.
+    reconfig_pattern = (
+        r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
+        r"[ \t]*encode_config\.rcParams\.maxQP\.qpInterP = max_delta_qp;\n"
+        r"[ \t]*ConfigureDesktopBuffer\(encode_config\.rcParams\);\n"
+        r"[ \t]*\}"
+    )
+    rc_match = re.search(reconfig_pattern, updated)
+    if not rc_match:
+        raise PatchError(
+            f"[{path}] Could not locate ReconfigureRate UsesDesktopFrameBudget block."
+        )
+    rc_indent = rc_match.group("indent")
+    reconfig_replacement = (
+        f"{rc_indent}if (UsesDesktopFrameBudget()) {{\n"
+        f"{rc_indent}  encode_config.rcParams.maxQP.qpInterP = max_delta_qp;\n"
+        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams);\n"
+        f"{rc_indent}}} else if (initial_config_.video_content_type == {screen_content_enum}) {{\n"
+        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams);\n"
+        f"{rc_indent}}}"
+    )
+    updated = replace_exact_once(
+        updated,
+        reconfig_pattern,
+        reconfig_replacement,
+        description="apply 167ms desktop VBV buffer to NVENC AV1 ScreenContent in ReconfigureRate",
+        path=path,
+    )
+
+    # 9c: Extend SupportsInputFrameRateUpdates / PrefersAdmissionFrameRate / SetInputFrameRate
+    #     to all ScreenContent codecs (so NVENC AV1 also avoids idle 1 fps burst).
+    fps_methods_pattern = (
+        r"bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates\(\) const \{\n"
+        r"[ \t]*return fallback_ \? fallback_->SupportsInputFrameRateUpdates\(\) : UsesDesktopFrameBudget\(\);\n"
+        r"\}\n\n"
+        r"bool NvidiaVideoEncoder::PrefersAdmissionFrameRate\(\) const \{\n"
+        r"[ \t]*return fallback_ \? fallback_->PrefersAdmissionFrameRate\(\) : UsesDesktopFrameBudget\(\);\n"
+        r"\}\n\n"
+        r"int NvidiaVideoEncoder::SetInputFrameRate\(int fps\) \{\n"
+        r"[ \t]*if \(fallback_\) return fallback_->SetInputFrameRate\(fps\);\n"
+        r"[ \t]*if \(!encoder_ \|\| !UsesDesktopFrameBudget\(\) \|\| fps <= 0\) return -1;"
+    )
+    fps_methods_replacement = (
+        "bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {\n"
+        f"  return fallback_ ? fallback_->SupportsInputFrameRateUpdates()\n"
+        f"                   : initial_config_.video_content_type == {screen_content_enum};\n"
+        "}\n\n"
+        "bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {\n"
+        f"  return fallback_ ? fallback_->PrefersAdmissionFrameRate()\n"
+        f"                   : initial_config_.video_content_type == {screen_content_enum};\n"
+        "}\n\n"
+        "int NvidiaVideoEncoder::SetInputFrameRate(int fps) {\n"
+        "  if (fallback_) return fallback_->SetInputFrameRate(fps);\n"
+        f"  if (!encoder_ || initial_config_.video_content_type != {screen_content_enum} || fps <= 0) return -1;"
+    )
+    updated = replace_exact_once(
+        updated,
+        fps_methods_pattern,
+        fps_methods_replacement,
+        description="enable PrefersAdmissionFrameRate and 30fps floor for all NVENC ScreenContent codecs including AV1",
+        path=path,
+    )
+
+    assert_contains(
+        updated,
+        [
+            "Also bound NVENC AV1 desktop VBV (~167 ms)",
+            f"initial_config_.video_content_type != {screen_content_enum}",
+        ],
+        path=path,
+        description="nvidia_video_encoder AV1 desktop VBV and admission FPS",
+    )
+    write_text_preserve_eol(path, updated, eol)
+    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    return path
+
+
+def patch_videotoolbox_encoder(src_dir: Path) -> Path:
+    """Patch 10: Clamp idle PTS gaps (<=167 ms), floor SetInputFrameRate (>=30), and restore limit_desktop_refresh_ on macOS."""
+    path = src_dir / "media/video/encode/video_toolbox/video_toolbox_encoder.mm"
+    text, eol = read_text_preserve_eol(path)
+    fps_field = "expected_fps_" if "expected_fps_" in text else "max_fps_"
+
+    # 10a: Add captured_timestamp to FrameCallbackContext.
+    ctx_pattern = (
+        r"(?P<indent>[ \t]*)struct FrameCallbackContext \{\n"
+        r"[ \t]*function<int\(const EncodedFrame&\)> callback;\n"
+        r"[ \t]*uint64_t generation = 0;\n"
+        r"[ \t]*\};"
+    )
+    ctx_match = re.search(ctx_pattern, text)
+    if not ctx_match:
+        raise PatchError(f"[{path}] Could not locate FrameCallbackContext struct.")
+    ctx_indent = ctx_match.group("indent")
+    ctx_replacement = (
+        f"{ctx_indent}struct FrameCallbackContext {{\n"
+        f"{ctx_indent}  function<int(const EncodedFrame&)> callback;\n"
+        f"{ctx_indent}  uint64_t generation = 0;\n"
+        f"{ctx_indent}  int64_t captured_timestamp = 0;\n"
+        f"{ctx_indent}}};"
+    )
+    updated = replace_exact_once(
+        text,
+        ctx_pattern,
+        ctx_replacement,
+        description="add captured_timestamp to VideoToolbox FrameCallbackContext",
+        path=path,
+    )
+
+    # 10b: Update RegisterFrameCallback declaration and add encoder PTS tracking members.
+    reg_decl_pattern = (
+        r"(?P<indent>[ \t]*)void\* RegisterFrameCallback\(\n"
+        r"[ \t]*function<int\(const EncodedFrame&\)> callback\);"
+    )
+    rd_match = re.search(reg_decl_pattern, updated)
+    if not rd_match:
+        raise PatchError(f"[{path}] Could not locate RegisterFrameCallback declaration.")
+    rd_indent = rd_match.group("indent")
+    reg_decl_replacement = (
+        f"{rd_indent}void* RegisterFrameCallback(\n"
+        f"{rd_indent}    function<int(const EncodedFrame&)> callback,\n"
+        f"{rd_indent}    int64_t captured_timestamp);"
+    )
+    updated = replace_exact_once(
+        updated,
+        reg_decl_pattern,
+        reg_decl_replacement,
+        description="update RegisterFrameCallback declaration to preserve captured_timestamp",
+        path=path,
+    )
+
+    seq_member_pattern = r"(?P<indent>[ \t]*)int seq_ = 0;"
+    sm_match = re.search(seq_member_pattern, updated)
+    if not sm_match:
+        raise PatchError(f"[{path}] Could not locate seq_ member in VideoToolboxEncoder::Impl.")
+    sm_indent = sm_match.group("indent")
+    seq_member_replacement = (
+        f"{sm_indent}int seq_ = 0;\n"
+        f"{sm_indent}int64_t last_capture_us_ = -1;\n"
+        f"{sm_indent}int64_t encoder_pts_us_ = 0;"
+    )
+    updated = replace_exact_once(
+        updated,
+        seq_member_pattern,
+        seq_member_replacement,
+        description="add clamped encoder PTS fields to VideoToolboxEncoder::Impl",
+        path=path,
+    )
+
+    # 10c: Restore limit_desktop_refresh_ in v1.7.13-1 Balanced mode (when present).
+    if "limit_desktop_refresh_ =" in updated:
+        ldr_pattern = (
+            r"(?P<indent>[ \t]*)limit_desktop_refresh_ = hevc_ && config\.UseDesktopRealtimeRateControl\(\) &&\n"
+            r"[ \t]*config\.video_degradation_preference ==\n"
+            r"[ \t]*(?:MiniRtcVideoDegradationPreference::|MiniRtcVideoDegradationPreference)MaintainResolution;"
+        )
+        ldr_match = re.search(ldr_pattern, updated)
+        if not ldr_match:
+            raise PatchError(f"[{path}] Could not locate limit_desktop_refresh_ initialization.")
+        ldr_indent = ldr_match.group("indent")
+        ldr_replacement = (
+            f"{ldr_indent}// Keep HEVC desktop refresh rate protection active in v1.7.13+ Balanced mode.\n"
+            f"{ldr_indent}limit_desktop_refresh_ = hevc_ && config.UseDesktopRealtimeRateControl();"
+        )
+        updated = replace_exact_once(
+            updated,
+            ldr_pattern,
+            ldr_replacement,
+            description="restore limit_desktop_refresh_ on Balanced desktop mode",
+            path=path,
+        )
+
+    # 10d: Reset encoder PTS timeline inside ResetCodecState().
+    reset_pattern = (
+        r"(?P<head>void VideoToolboxEncoder::Impl::ResetCodecState\(\) \{\n"
+        r"(?:[ \t]*//.*\n)*"
+        r"[ \t]*seq_ = 0;)"
+    )
+    reset_match = re.search(reset_pattern, updated)
+    if not reset_match:
+        raise PatchError(f"[{path}] Could not locate VideoToolboxEncoder::Impl::ResetCodecState.")
+    reset_replacement = (
+        f"{reset_match.group('head')}\n"
+        "  last_capture_us_ = -1;\n"
+        "  encoder_pts_us_ = 0;"
+    )
+    updated = replace_exact_once(
+        updated,
+        reset_pattern,
+        reset_replacement,
+        description="reset VideoToolbox clamped PTS state in ResetCodecState",
+        path=path,
+    )
+
+    # 10e: Clamp idle PTS gaps to 167 ms and pass explicit duration to VTCompressionSessionEncodeFrame,
+    #      while keeping real CapturedTimestamp() in FrameCallbackContext (no CBR static filler bloat).
+    pts_pattern = r"(?P<indent>[ \t]*)CMTime pts = CMTimeMake\(raw_frame\.CapturedTimestamp\(\), 1000000\);"
+    pts_match = re.search(pts_pattern, updated)
+    if not pts_match:
+        raise PatchError(f"[{path}] Could not locate VideoToolbox CMTime pts construction.")
+    pts_indent = pts_match.group("indent")
+    pts_replacement = (
+        f"{pts_indent}const int64_t capture_us = raw_frame.CapturedTimestamp();\n"
+        f"{pts_indent}const int64_t nominal_us = 1000000 / std::clamp({fps_field}, 1, 240);\n"
+        f"{pts_indent}int64_t delta_us = nominal_us;\n"
+        f"{pts_indent}if (last_capture_us_ >= 0 && capture_us > last_capture_us_) {{\n"
+        f"{pts_indent}  // Clamp multi-second static-desktop gaps to 167 ms so VideoToolbox's leaky bucket\n"
+        f"{pts_indent}  // does not drain completely and spike when scrolling resumes.\n"
+        f"{pts_indent}  delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);\n"
+        f"{pts_indent}}}\n"
+        f"{pts_indent}encoder_pts_us_ = last_capture_us_ < 0 ? capture_us : encoder_pts_us_ + delta_us;\n"
+        f"{pts_indent}last_capture_us_ = capture_us;\n"
+        f"{pts_indent}CMTime pts = CMTimeMake(encoder_pts_us_, 1000000);\n"
+        f"{pts_indent}CMTime frame_duration = CMTimeMake(delta_us, 1000000);"
+    )
+    updated = replace_exact_once(
+        updated,
+        pts_pattern,
+        pts_replacement,
+        description="clamp idle PTS gaps to 167 ms in VideoToolboxEncoder::Impl::Encode",
+        path=path,
+    )
+
+    reg_call_pattern = (
+        r"(?P<indent>[ \t]*)void\* frame_callback =\n"
+        r"[ \t]*RegisterFrameCallback\(std::move\(on_encoded_image\)\);"
+    )
+    rcall_match = re.search(reg_call_pattern, updated)
+    if not rcall_match:
+        raise PatchError(f"[{path}] Could not locate RegisterFrameCallback call site.")
+    rcall_indent = rcall_match.group("indent")
+    reg_call_replacement = (
+        f"{rcall_indent}void* frame_callback =\n"
+        f"{rcall_indent}    RegisterFrameCallback(std::move(on_encoded_image), capture_us);"
+    )
+    updated = replace_exact_once(
+        updated,
+        reg_call_pattern,
+        reg_call_replacement,
+        description="pass real capture_us into RegisterFrameCallback",
+        path=path,
+    )
+
+    encode_call_pattern = (
+        r"(?P<indent>[ \t]*)OSStatus status = VTCompressionSessionEncodeFrame\(\n"
+        r"[ \t]*session_, pixel_buffer, pts, kCMTimeInvalid, frame_options,\n"
+        r"[ \t]*frame_callback, nullptr\);"
+    )
+    ec_match = re.search(encode_call_pattern, updated)
+    if not ec_match:
+        raise PatchError(f"[{path}] Could not locate VTCompressionSessionEncodeFrame call.")
+    ec_indent = ec_match.group("indent")
+    encode_call_replacement = (
+        f"{ec_indent}OSStatus status = VTCompressionSessionEncodeFrame(\n"
+        f"{ec_indent}    session_, pixel_buffer, pts, frame_duration, frame_options,\n"
+        f"{ec_indent}    frame_callback, nullptr);"
+    )
+    updated = replace_exact_once(
+        updated,
+        encode_call_pattern,
+        encode_call_replacement,
+        description="pass explicit clamped frame_duration to VTCompressionSessionEncodeFrame",
+        path=path,
+    )
+
+    reg_def_pattern = (
+        r"void\* VideoToolboxEncoder::Impl::RegisterFrameCallback\(\n"
+        r"[ \t]*function<int\(const EncodedFrame&\)> callback\) \{\n"
+        r"[ \t]*if \(!callback\) \{\n"
+        r"[ \t]*return nullptr;\n"
+        r"[ \t]*\}\n\n"
+        r"[ \t]*FrameCallbackContext context\{std::move\(callback\),\n"
+        r"[ \t]*session_generation_\.load\(\)\};"
+    )
+    reg_def_replacement = (
+        "void* VideoToolboxEncoder::Impl::RegisterFrameCallback(\n"
+        "    function<int(const EncodedFrame&)> callback,\n"
+        "    int64_t captured_timestamp) {\n"
+        "  if (!callback) {\n"
+        "    return nullptr;\n"
+        "  }\n\n"
+        "  FrameCallbackContext context{std::move(callback),\n"
+        "                               session_generation_.load(),\n"
+        "                               captured_timestamp};"
+    )
+    updated = replace_exact_once(
+        updated,
+        reg_def_pattern,
+        reg_def_replacement,
+        description="store captured_timestamp in RegisterFrameCallback definition",
+        path=path,
+    )
+
+    # 10f: Floor SetInputFrameRate at min(30, max_fps_) (when present, i.e. 42714ba+).
+    if "int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate)" in updated:
+        vt_fps_pattern = (
+            r"int VideoToolboxEncoder::Impl::SetInputFrameRate\(int frame_rate\) \{\n"
+            r"[ \t]*lock_guard<mutex> guard\(lock_\);\n"
+            r"[ \t]*return SetExpectedFrameRateLocked\(std::min\(frame_rate, max_fps_\)\);\n"
+            r"\}"
+        )
+        vt_fps_replacement = (
+            "int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate) {\n"
+            "  lock_guard<mutex> guard(lock_);\n"
+            "  // Keep ExpectedFrameRate >= 30 fps (matching NVENC) so transient admission dips\n"
+            "  // never inflate per-frame VideoToolbox bit budgets when motion resumes.\n"
+            "  const int clamped_fps =\n"
+            "      std::min(max_fps_, std::max(std::min(30, max_fps_), frame_rate));\n"
+            "  return SetExpectedFrameRateLocked(clamped_fps);\n"
+            "}"
+        )
+        updated = replace_exact_once(
+            updated,
+            vt_fps_pattern,
+            vt_fps_replacement,
+            description="enforce 30fps minimum floor on VideoToolbox SetInputFrameRate",
+            path=path,
+        )
+
+    # 10g: Restore exact real captured_timestamp onto EncodedFrame in HandleEncodedSampleBuffer.
+    ts_restore_pattern = (
+        r"(?P<indent>[ \t]*)frame\.SetCapturedTimestamp\(CMSampleBufferGetOutputPresentationTimeStamp\(sampleBuffer\)\.value\);"
+    )
+    ts_match = re.search(ts_restore_pattern, updated)
+    if not ts_match:
+        raise PatchError(f"[{path}] Could not locate HandleEncodedSampleBuffer SetCapturedTimestamp.")
+    ts_indent = ts_match.group("indent")
+    ts_restore_replacement = f"{ts_indent}frame.SetCapturedTimestamp(context.captured_timestamp);"
+    updated = replace_exact_once(
+        updated,
+        ts_restore_pattern,
+        ts_restore_replacement,
+        description="restore real captured_timestamp in HandleEncodedSampleBuffer",
+        path=path,
+    )
+
+    assert_contains(
+        updated,
+        [
+            "int64_t captured_timestamp = 0;",
+            "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
+            "frame.SetCapturedTimestamp(context.captured_timestamp);",
+        ],
+        path=path,
+        description="video_toolbox_encoder idle PTS clamp and real timestamp restoration",
+    )
+    write_text_preserve_eol(path, updated, eol)
+    print(f"[OK] Patched {path} (fps_field={fps_field})")
+    return path
+
+
 def print_git_diff(minirtc_dir: Path) -> None:
     result = subprocess.run(
         ["git", "-c", "safe.directory=*", "-C", str(minirtc_dir), "diff"],
@@ -967,6 +1470,9 @@ def main() -> int:
         patch_resolution_adapter(src_dir)
         patch_desktop_startup(src_dir)
         patch_ice_transport_controller(src_dir)
+        patch_encoder_sample_clock(src_dir)
+        patch_nvidia_video_encoder(src_dir)
+        patch_videotoolbox_encoder(src_dir)
         print_git_diff(minirtc_dir)
     except PatchError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

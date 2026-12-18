@@ -273,6 +273,7 @@ jobs:
             echo ""
             echo "### 已生效的 MiniRTC 补丁（macOS）"
             echo "- **全路径锁定原生分辨率并按画面质量控码率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\` / \`desktop_startup.h\` / \`ice_transport_controller.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；封堵冷启动像素封顶、IDR 字节预算降分辨及编码耗时/带宽逐级降分辨；由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节目标与上限码率。"
+            echo "- **抑制 VideoToolbox 静止→滚动首秒码率脉冲**（\`video_toolbox_encoder.mm\`）：将编码器输入 PTS 静止间隔封顶为 \`167 ms\` 并显式传入帧时长（输出帧保留真实采集时间戳，不开启会注入静止填充的严格 CBR），设置 \`SetInputFrameRate ≥ 30 fps\` 下限，并在 \`v1.7.13+\` \`Balanced\` 模式下恢复 \`limit_desktop_refresh_\`。"
             echo ""
             echo "### SHA-256 校验值"
             echo '```text'

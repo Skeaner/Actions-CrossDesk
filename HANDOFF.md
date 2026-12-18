@@ -1,6 +1,6 @@
 # Actions-CrossDesk 项目上下文与操作记录（新会话交接文档）
 
-> **用途**：下次开启新会话维护或适配新版 CrossDesk / MiniRTC 时，直接附上本文件即可快速恢复完整项目背景、架构约束、全部 7 项补丁细节与历史踩坑经验。
+> **用途**：下次开启新会话维护或适配新版 CrossDesk / MiniRTC 时，直接附上本文件即可快速恢复完整项目背景、架构约束、全部 10 项补丁细节与历史踩坑经验。
 
 ---
 
@@ -42,13 +42,13 @@
 | `.github/workflows/build-macos-arm64.yml` | macOS `arm64` 构建流（`macos-26`、动态读取上游 `pkg_arm64.sh` 的 `MACOS_MIN_VERSION`、`.pkg` + `verify_app.sh` 校验、Artifacts + Release，同时支持 `workflow_dispatch` 与 `workflow_call`） |
 | `.github/workflows/watch-upstream-release.yml` | 每 6 小时自动检测上游新 Release；无状态去重（检查本仓库 `<upstream_tag>-amf-fix` Release 是否已存在）；并行调用上述两个构建流（`publish_release: false`），最后由 `publish-release` 统一打包发布 |
 | `scripts/check_upstream_release.py` | 过滤 `draft`、`prerelease`、`latest` 及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`，解析上游桌面端 Release commit 与 MiniRTC 最新 HEAD |
-| `scripts/patch_minirtc.py` | MiniRTC C++ 源码自动打补丁、锚点后置校验与 `git diff` 输出脚本（7 项补丁） |
+| `scripts/patch_minirtc.py` | MiniRTC C++ 源码自动打补丁、锚点后置校验与 `git diff` 输出脚本（10 项补丁） |
 | `README.md` | 面向使用者的项目说明、使用方法、产物说明与「画面质量」码率对照表 |
 | `HANDOFF.md` | 本文件（新会话交接记录） |
 
 ---
 
-## 4. `scripts/patch_minirtc.py` 全部 7 项补丁明细
+## 4. `scripts/patch_minirtc.py` 全部 10 项补丁明细
 
 ### 补丁 1：`src/media/video/encode/wmf/windows_capture_encoder.cpp`
 - **目的**：阻止桌面静止 1 秒后从零拷贝 AMD AMF 回退到 WMF。
@@ -61,11 +61,13 @@
   - 在 `ConfigureBufferControl("before_types", false)` 后检测 `CODECAPI_AVEncCommonMeanBitRate` 是否可动态修改以及 `burst_control_.writes_enabled()` / `dynamic_state()`，若不可动态调节则为 `config_.init_bitrate` / `opening_bitrate_` 设置 `6 Mbps` 保底下限（受 `config_.max_bitrate` 约束）。
 
 ### 补丁 3：`src/media/video/encode/amf/amf_video_encoder.cpp`
-- **目的**：同时兼顾 AMD AMF H.265 静态桌面锐利度与中/低画质下的码率硬上限约束。
+- **目的**：兼顾 AMD AMF H.265 静态桌面锐利度、中/低画质码率硬上限约束与静止转滚动防首秒脉冲。
 - **修改**：
   - `H.265 + ScreenContent` 下优先启用 `AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR）；
-  - `AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE` 限制为 `1.2x bitrate`（同时受 `config_.max_bitrate` 约束且保证 `>= bitrate`），并在 `Configure` 和 `SetTargetBitrate` 实时同步；
-  - 配置 1 秒 `AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE`（`std::clamp<int64_t>(bitrate, 2'000'000, 48'000'000)`），开启 `AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD = using_vbr_lat`，关闭 `AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ`；
+  - `AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE` 收紧至 **`1.05x bitrate`**（受 `config_.max_bitrate` 约束且保证 `>= bitrate`），在 `Configure` 与 `SetTargetBitrate` 实时同步；
+  - 静态 `AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE` 收紧至约 **`200 ms`**（`std::clamp<int64_t>(bitrate / 5, 500'000, 10'000'000)`），并配合动态 **`AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE`**（`std::clamp<int64_t>(bitrate / 5, 400'000, 10'000'000)`，在 `Configure` 与 `SetTargetBitrate` 同步更新，弥补静态 VBV 切画质后无法缩小的限制）；
+  - 开启 `AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD = using_vbr_lat`，关闭 `AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ`；
+  - 补齐 `PrefersAdmissionFrameRate() const override { return true; }`（自动检测 `media_codec.h` 是否存在该虚函数）并在 `SetInputFrameRate` 中施加 `≥30 fps` 下限，消除静止 1 fps 切回滚动时的首秒 60× 帧预算爆发；
   - 新增 `ApplyHevcScreenQp`：在 `Configure` 与每次 `SetTargetBitrate` 按当前码率像素密度 `ratio = bitrate / (pixels * 5.8)` 动态设置 `MAX_QP_I / MAX_QP_P`：
     - `ratio >= 0.75`（高画质）：`32 / 35`
     - `0.45 <= ratio < 0.75`（中画质）：`34 / 40`
@@ -95,6 +97,22 @@
 - **目的**：禁用 `Balanced` 模式下的 IDR 关键帧字节预算降分辨率路径。
 - **修改**：`UsesKeyframeSizeBudget` 固定返回 `false`（带 `(void)config;`）。
 
+### 补丁 8：`src/media/video/encode/encoder_input_timing.h`
+- **目的**：防止 Windows AMF / WMF 在桌面静止数秒后因输入 PTS 跳变排空硬件 VBV 漏桶。
+- **修改**：将 `EncoderSampleClock::Next()` 相邻帧 PTS 增量封顶为 `167 ms`（`167'000` µs），不影响输出 `EncodedFrame` 的真实采集时间戳。
+
+### 补丁 9：`src/media/video/encode/nvcodec/nvidia_video_encoder.cpp`（旧版无 `ConfigureDesktopBuffer` 时自动跳过）
+- **目的**：补齐 Windows NVIDIA NVENC **AV1** 桌面模式防静止突发保护（上游 `ba4208ab` 的 H.264/H.265 已有 167 ms VBV + 30 fps 下限，但漏掉了 AV1）。
+- **修改**：在 `InitBackend` / `ReconfigureRate` 对所有 `ScreenContent` 编码器应用 `ConfigureDesktopBuffer`（167 ms VBV），并将 `SupportsInputFrameRateUpdates` / `PrefersAdmissionFrameRate` / `SetInputFrameRate`（≥30 fps）扩展到 AV1，同时保持 `0..51` `maxQP` 仅限 H.264/H.265。
+
+### 补丁 10：`src/media/video/encode/video_toolbox/video_toolbox_encoder.mm`
+- **目的**：消除 macOS VideoToolbox 桌面静止→滚动时的空桶首秒码率脉冲（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
+- **修改**：
+  - `FrameCallbackContext` 保存真实 `captured_timestamp` 并在 `HandleEncodedSampleBuffer` 写回输出帧；
+  - 引入单调编码时间轴 `encoder_pts_us_`，将相邻帧间隔封顶为 `167 ms` 并显式传入 `frame_duration` 给 `VTCompressionSessionEncodeFrame`；
+  - `SetInputFrameRate` 增加 `std::min(30, max_fps_)` 下限（对齐 NVENC）；
+  - 移除 `limit_desktop_refresh_` 对 `MaintainResolution` 的过时门控，使其在 `v1.7.13-1` 的 `Balanced` 模式下恢复生效。
+
 ### 当前客户端「画面质量」实效对照表（60fps，30fps 自动减半，全程原生分辨率）
 
 | 画面质量 | 倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
@@ -117,6 +135,11 @@
    - 上游在 `v1.7.13` 将 `pkg_arm64.sh` 中的 `MACOS_MIN_VERSION` 从 `14.0` 降为 `13.0`；`build-macos-arm64.yml` 已改为动态从 `pkg_arm64.sh` 解析该值写入 `MACOSX_DEPLOYMENT_TARGET` 并纳入缓存 key，后续上游再调整版本号时无需手动改 workflow。
 5. **CrossDesk `v1.7.13-1` 架构变动**：
    - 上游删除了客户端 UI 中的「画面偏好」选项并硬编码 `Balanced`（`kAutomaticVideoPreference`），且 MiniRTC 默认起播码率改为 `300 kbps`；未来升级若再出现降分辨率现象，优先排查 `desktop_startup.h`、`ice_transport_controller.cpp`（`UsesKeyframeSizeBudget`、`PrepareStartupKeyframe`）与 `resolution_adapter.cpp`（`GetNextLowerResolution`、`GetResolution`）。
-6. **上游演进导致 `patch_minirtc.py` 报错时的标准排查流程**：
+6. **「静止→滚动」首秒码率冲高回落的三端关键知识点**：
+   - `AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE` 在 AMF SDK 中是**静态属性**（`Init()` 后不可改），需在 `Configure()` 设小（~200 ms）并配合动态属性 `AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE` 在 `SetTargetBitrate()` 同步收紧；
+   - `AmfVideoEncoder` 上游漏写 `PrefersAdmissionFrameRate() = true`，会导致静止 1 fps 期间把 AMF 帧率改成 1 fps；
+   - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），应保持低延迟 `AverageBitRate + DataRateLimits` 并通过封顶编码输入 PTS 跳变（≤167 ms）解决空桶冲高；
+   - **NVENC AV1** 的 QP 范围是 `0..255` 而非 `0..51`，扩展桌面 VBV / 帧率下限时切勿把 H.264/H.265 的 `maxQP=45/46` 套到 AV1。
+7. **上游演进导致 `patch_minirtc.py` 报错时的标准排查流程**：
    - 拉取报错日志中显示的 `CROSSDESK_REF` 与 `MINIRTC_REF` 到临时目录，对照 `scripts/patch_minirtc.py` 对应函数的正则锚点检查上游源码改动；
    - 修改补丁后务必在最新 commit + 历史基线 commit 上验证通过，并确认重复运行会触发 Fail-Fast（退出码 `1`）。
