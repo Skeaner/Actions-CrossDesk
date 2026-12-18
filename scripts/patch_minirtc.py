@@ -262,14 +262,13 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
 
 
 def patch_amf_video_encoder(src_dir: Path) -> Path:
-    """Patch 3: Optimize native AMD AMF HEVC ScreenContent quality & preference-based QP."""
+    """Patch 3: Enforce AMF HEVC bitrate cap via VBV/HRD + adaptive QP while keeping static screens sharp."""
     path = src_dir / "media/video/encode/amf/amf_video_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
     screen_content_enum = detect_screen_content_enum(text, path)
-    pref_prefix = degradation_pref_prefix(screen_content_enum)
 
-    # 3a: Keep AMF HEVC peak bitrate synchronized with target bitrate (1.2x overshoot cap)
-    #     under LATENCY_CONSTRAINED_VBR.
+    # 3a: Keep AMF HEVC peak bitrate (1.2x cap) and density-based MAX_QP_I/P
+    #     synchronized on live SetTargetBitrate updates (High/Medium/Low quality switches).
     set_bitrate_pattern = (
         r"(?P<indent>[ \t]*)int SetTargetBitrate\(int bitrate\) override \{\n"
         r"[ \t]*if \(bitrate <= 0\) return -1;\n"
@@ -296,16 +295,23 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{sb_indent}  const bool hevc_screen_content =\n"
         f"{sb_indent}      codec_ == VideoCodecType::H265 &&\n"
         f"{sb_indent}      config_.video_content_type == {screen_content_enum};\n"
-        f"{sb_indent}  const int peak_bitrate = static_cast<int>(std::min<int64_t>(\n"
-        f"{sb_indent}      static_cast<int64_t>(bitrate) * 120 / 100,\n"
-        f"{sb_indent}      static_cast<int64_t>(config_.max_bitrate)));\n"
+        f"{sb_indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 120 / 100;\n"
+        f"{sb_indent}  const int peak_bitrate = static_cast<int>(\n"
+        f"{sb_indent}      config_.max_bitrate > 0\n"
+        f"{sb_indent}          ? std::max<int64_t>(bitrate, std::min<int64_t>(raw_peak, static_cast<int64_t>(config_.max_bitrate)))\n"
+        f"{sb_indent}          : raw_peak);\n"
         f"{sb_indent}  if (hevc_screen_content && bitrate > config_.init_bitrate) {{\n"
         f"{sb_indent}    component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
         f"{sb_indent}  }}\n"
         f"{sb_indent}  if (component_->SetProperty(properties_.bitrate, amf_int64(bitrate)) != AMF_OK)\n"
         f"{sb_indent}    return -1;\n"
-        f"{sb_indent}  if (hevc_screen_content && bitrate <= config_.init_bitrate) {{\n"
-        f"{sb_indent}    component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
+        f"{sb_indent}  if (hevc_screen_content) {{\n"
+        f"{sb_indent}    if (bitrate <= config_.init_bitrate) {{\n"
+        f"{sb_indent}      component_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
+        f"{sb_indent}    }}\n"
+        f"{sb_indent}    if (size_.first > 0 && size_.second > 0) {{\n"
+        f"{sb_indent}      ApplyHevcScreenQp(component_, bitrate, size_.first, size_.second);\n"
+        f"{sb_indent}    }}\n"
         f"{sb_indent}  }}\n"
         f"{sb_indent}  config_.init_bitrate = bitrate;\n"
         f"{sb_indent}  return 0;\n"
@@ -315,13 +321,49 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         text,
         set_bitrate_pattern,
         set_bitrate_replacement,
-        description="keep AMF HEVC peak bitrate synchronized with target bitrate (1.2x cap)",
+        description="keep AMF HEVC peak bitrate and dynamic QP synchronized on SetTargetBitrate",
         path=path,
     )
 
-    # 3b: Configure LATENCY_CONSTRAINED_VBR, preference-aware MAX_QP_I/P
-    #     (MaintainResolution: 32/34, Balanced: 34/38, MaintainFrameRate: 36/42),
-    #     1.2x peak cap, and disable VBAQ & ENFORCE_HRD for HEVC ScreenContent.
+    # 3b: Inject ApplyHevcScreenQp helper right before Configure().
+    configure_sig_pattern = r"(?P<indent>[ \t]*)bool Configure\(int width, int height, bool fit_initial_size = false\) \{"
+    cs_match = re.search(configure_sig_pattern, updated)
+    if not cs_match:
+        raise PatchError(
+            f"[{path}] Could not locate AmfVideoEncoder::Configure signature."
+        )
+    cs_indent = cs_match.group("indent")
+    qp_helper_replacement = (
+        f"{cs_indent}void ApplyHevcScreenQp(amf::AMFComponent* component, int bitrate, int width, int height) const {{\n"
+        f"{cs_indent}  const int64_t pixels = std::max<int64_t>(1, static_cast<int64_t>(width) * height);\n"
+        f"{cs_indent}  // 5.8 bps/pixel at 60 fps matches 1080p~12M, 2K~21.4M, 4K~48M full-tier targets.\n"
+        f"{cs_indent}  const double full_tier_bps = static_cast<double>(pixels) * 5.8;\n"
+        f"{cs_indent}  const double ratio = full_tier_bps > 0.0 ? static_cast<double>(bitrate) / full_tier_bps : 1.0;\n"
+        f"{cs_indent}  amf_int64 max_qp_i = 32;\n"
+        f"{cs_indent}  amf_int64 max_qp_p = 35;\n"
+        f"{cs_indent}  if (ratio < 0.45) {{\n"
+        f"{cs_indent}    max_qp_i = 36;\n"
+        f"{cs_indent}    max_qp_p = 45;\n"
+        f"{cs_indent}  }} else if (ratio < 0.75) {{\n"
+        f"{cs_indent}    max_qp_i = 34;\n"
+        f"{cs_indent}    max_qp_p = 40;\n"
+        f"{cs_indent}  }}\n"
+        f"{cs_indent}  component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, max_qp_i);\n"
+        f"{cs_indent}  component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, max_qp_p);\n"
+        f"{cs_indent}}}\n"
+        f"\n"
+        f"{cs_indent}bool Configure(int width, int height, bool fit_initial_size = false) {{"
+    )
+    updated = replace_exact_once(
+        updated,
+        configure_sig_pattern,
+        qp_helper_replacement,
+        description="add ApplyHevcScreenQp bitrate-density QP helper",
+        path=path,
+    )
+
+    # 3c: Configure LATENCY_CONSTRAINED_VBR, 1.2x peak cap, 1s VBV buffer + ENFORCE_HRD,
+    #     bitrate-density MaxQP, and disable VBAQ for HEVC ScreenContent.
     configure_pattern = (
         r"(?P<indent>[ \t]*)if \(!SetProperty\(component, properties_\.profile, properties_\.profile_value\) \|\|\n"
         r"[ \t]*!SetProperty\(component, properties_\.rate_control, properties_\.cbr\) \|\|\n"
@@ -343,14 +385,14 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{indent}const bool hevc_screen_content =\n"
         f"{indent}    codec_ == VideoCodecType::H265 &&\n"
         f"{indent}    config_.video_content_type == {screen_content_enum};\n"
+        f"{indent}bool using_vbr_lat = false;\n"
         f"{indent}bool rate_control_ok = false;\n"
         f"{indent}if (hevc_screen_content) {{\n"
-        f"{indent}  rate_control_ok = SetProperty(\n"
+        f"{indent}  using_vbr_lat = SetProperty(\n"
         f"{indent}      component, properties_.rate_control,\n"
         f"{indent}      amf_int64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR));\n"
-        f"{indent}  if (!rate_control_ok) {{\n"
-        f"{indent}    rate_control_ok = SetProperty(component, properties_.rate_control, properties_.cbr);\n"
-        f"{indent}  }}\n"
+        f"{indent}  rate_control_ok = using_vbr_lat ||\n"
+        f"{indent}      SetProperty(component, properties_.rate_control, properties_.cbr);\n"
         f"{indent}}} else {{\n"
         f"{indent}  rate_control_ok = SetProperty(component, properties_.rate_control, properties_.cbr);\n"
         f"{indent}}}\n"
@@ -364,31 +406,25 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{indent}if (config_.video_content_type == {screen_content_enum})\n"
         f"{indent}  SetProperty(component, properties_.filler_data, false);\n"
         f"{indent}if (hevc_screen_content) {{\n"
-        f"{indent}  // Prevent static screen blurriness while scaling dynamic QP by degradation preference.\n"
-        f"{indent}  const int peak_bitrate = static_cast<int>(std::min<int64_t>(\n"
-        f"{indent}      static_cast<int64_t>(bitrate) * 120 / 100,\n"
-        f"{indent}      static_cast<int64_t>(config_.max_bitrate)));\n"
-        f"{indent}  amf_int64 max_qp_i = 32;\n"
-        f"{indent}  amf_int64 max_qp_p = 34;\n"
-        f"{indent}  if (config_.video_degradation_preference == {pref_prefix}Balanced) {{\n"
-        f"{indent}    max_qp_i = 34;\n"
-        f"{indent}    max_qp_p = 38;\n"
-        f"{indent}  }} else if (config_.video_degradation_preference == {pref_prefix}MaintainFrameRate) {{\n"
-        f"{indent}    max_qp_i = 36;\n"
-        f"{indent}    max_qp_p = 42;\n"
-        f"{indent}  }}\n"
+        f"{indent}  // Enforce bitrate ceiling via 1s VBV + HRD in VBR_LAT while keeping static desktop sharp.\n"
+        f"{indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 120 / 100;\n"
+        f"{indent}  const int peak_bitrate = static_cast<int>(\n"
+        f"{indent}      config_.max_bitrate > 0\n"
+        f"{indent}          ? std::max<int64_t>(bitrate, std::min<int64_t>(raw_peak, static_cast<int64_t>(config_.max_bitrate)))\n"
+        f"{indent}          : raw_peak);\n"
+        f"{indent}  const int64_t vbv_bits = std::clamp<int64_t>(bitrate, 2'000'000, 48'000'000);\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));\n"
-        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, max_qp_i);\n"
-        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, max_qp_p);\n"
+        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, amf_int64(vbv_bits));\n"
         f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false);\n"
-        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false);\n"
+        f"{indent}  SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat);\n"
+        f"{indent}  ApplyHevcScreenQp(component, bitrate, width, height);\n"
         f"{indent}}}"
     )
     updated = replace_exact_once(
         updated,
         configure_pattern,
         configure_replacement,
-        description="optimize AMF HEVC ScreenContent rate control, preference-aware MaxQP, VBAQ, and HRD",
+        description="optimize AMF HEVC ScreenContent rate control, VBV/HRD cap, dynamic MaxQP, and VBAQ",
         path=path,
     )
 
@@ -398,11 +434,10 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
             f"config_.video_content_type == {screen_content_enum}",
             "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
             "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
-            "static_cast<int64_t>(bitrate) * 120 / 100",
-            "AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, max_qp_i",
-            "AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, max_qp_p",
+            "AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE",
             "AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false",
-            "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false",
+            "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat",
+            "ApplyHevcScreenQp(component, bitrate, width, height);",
         ],
         path=path,
         description="amf_video_encoder HEVC ScreenContent tuning",
@@ -452,8 +487,7 @@ def patch_video_bitrate_tiers(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 4b: Keep full native resolution across High / Medium / Low quality settings;
-    #     quality controls bitrate scaling in ResolutionAdapter instead of downscaling pixels.
+    # 4b: Keep full native resolution across High / Medium / Low quality settings.
     if not is_legacy:
         max_pixels_pattern = (
             r"int MaxPixels\(MiniRtcVideoQuality quality\) \{\n"
@@ -519,31 +553,24 @@ def patch_video_bitrate_tiers(src_dir: Path) -> Path:
 
 
 def patch_resolution_adapter(src_dir: Path) -> Path:
-    """Patch 5: Keep native ScreenContent resolution and scale bitrate by quality & preference."""
+    """Patch 5: Keep native ScreenContent resolution across all paths and scale bitrate purely by Video Quality."""
     path = src_dir / "media/resolution_adapter/resolution_adapter.cpp"
     text, eol = read_text_preserve_eol(path)
     screen_content_enum = detect_screen_content_enum(text, path)
     pref_prefix = degradation_pref_prefix(screen_content_enum)
     uses_video_bitrate_ns = "video_bitrate::ScreenRates" in text
 
-    # 5a: Inject ScreenQualityBitrateScale & ScreenPreferenceBitrateScale helpers in anonymous namespace.
+    # 5a: Inject ScreenQualityBitrateScale helper in anonymous namespace.
+    #     CrossDesk v1.7.13-1 retired the Video Preference UI and forces Balanced,
+    #     so Video Quality (High 1.00x / Medium 0.55x / Low 0.30x) directly drives bitrate.
     helper_anchor_pattern = r"libyuv::FilterMode ScaleFilterForContent\(MiniRtcVideoContentType content_type\) \{"
     helper_replacement = (
         "double ScreenQualityBitrateScale(MiniRtcVideoQuality quality) {\n"
         "  switch (quality) {\n"
         "    case MiniRtcVideoQualityHigh: return 1.00;\n"
-        "    case MiniRtcVideoQualityMedium: return 0.60;\n"
-        "    default: return 0.35;\n"
+        "    case MiniRtcVideoQualityMedium: return 0.55;\n"
+        "    default: return 0.30;\n"
         "  }\n"
-        "}\n"
-        "\n"
-        "double ScreenPreferenceBitrateScale(MiniRtcVideoDegradationPreference preference) {\n"
-        "  switch (preference) {\n"
-        f"    case {pref_prefix}MaintainResolution: return 1.00;\n"
-        f"    case {pref_prefix}Balanced: return 0.75;\n"
-        f"    case {pref_prefix}MaintainFrameRate: return 0.55;\n"
-        "  }\n"
-        "  return 1.00;\n"
         "}\n"
         "\n"
         "libyuv::FilterMode ScaleFilterForContent(MiniRtcVideoContentType content_type) {"
@@ -552,11 +579,11 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         text,
         helper_anchor_pattern,
         helper_replacement,
-        description="add ScreenQualityBitrateScale and ScreenPreferenceBitrateScale helpers",
+        description="add ScreenQualityBitrateScale helper",
         path=path,
     )
 
-    # 5b: Scale MaxMediaBitrate by quality * preference for ScreenContent.
+    # 5b: Scale MaxMediaBitrate by video quality for ScreenContent (no hidden Balanced discount).
     if uses_video_bitrate_ns:
         max_media_pattern = (
             r"int ResolutionAdapter::MaxMediaBitrate\(int width, int height\) const \{\n"
@@ -571,8 +598,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
             f"  if (video_content_type_ != {screen_content_enum})\n"
             "    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.\n"
             "  const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);\n"
-            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_) *\n"
-            "                            ScreenPreferenceBitrateScale(video_degradation_preference_);\n"
+            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
             "  const int scaled = static_cast<int>(std::lround(\n"
             "      video_bitrate::ScreenRates(pixels, video_frame_rate_).maximum_bps * rate_scale));\n"
             "  return std::max(500'000, scaled);\n"
@@ -596,8 +622,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
             "  int pixels = GetMaxPixelsForQuality();\n"
             "  if (width > 0 && height > 0)\n"
             "    pixels = static_cast<int>(std::min<int64_t>(pixels, int64_t(width) * height));\n"
-            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_) *\n"
-            "                            ScreenPreferenceBitrateScale(video_degradation_preference_);\n"
+            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
             "  const int scaled = static_cast<int>(std::lround(\n"
             "      ScreenBitratesForPixels(pixels, video_frame_rate_).maximum_bps * rate_scale));\n"
             "  return std::max(500'000, scaled);\n"
@@ -607,11 +632,11 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         max_media_pattern,
         max_media_replacement,
-        description="scale MaxMediaBitrate by video quality and degradation preference",
+        description="scale MaxMediaBitrate by video quality",
         path=path,
     )
 
-    # 5c: Scale ScreenMotionBudget proportionally so frame-rate adaptation stays aligned with lowered caps.
+    # 5c: Scale ScreenMotionBudget proportionally so frame-rate adaptation stays aligned with quality caps.
     screen_scale_call = "video_bitrate::ScreenScale(fps)" if uses_video_bitrate_ns else "ScreenBitrateScale(fps)"
     motion_budget_pattern = (
         r"int ResolutionAdapter::ScreenMotionBudget\(double recommended_kbps_60, int pixels,\n"
@@ -630,8 +655,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
     motion_budget_replacement = (
         "int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels,\n"
         "                                          int fps) const {\n"
-        "  const double rate_scale = ScreenQualityBitrateScale(video_quality_) *\n"
-        "                            ScreenPreferenceBitrateScale(video_degradation_preference_);\n"
+        "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
         "  if (IsHighDetailBalancedHevc()) {\n"
         "    const double motion = std::sqrt(std::max(60, fps) / 60.0);\n"
         "    return static_cast<int>(\n"
@@ -645,7 +669,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         motion_budget_pattern,
         motion_budget_replacement,
-        description="scale ScreenMotionBudget by video quality and degradation preference",
+        description="scale ScreenMotionBudget by video quality",
         path=path,
     )
 
@@ -663,15 +687,13 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
     limits_max_replacement = (
         f"{lm_indent}required = ScreenMotionBudget(tier.recommended_kbps_60, pixels, fps);\n"
         f"{lm_indent}maximum = static_cast<int>(std::lround(\n"
-        f"{lm_indent}    tier.maximum_kbps_60 * scale *\n"
-        f"{lm_indent}    ScreenQualityBitrateScale(video_quality_) *\n"
-        f"{lm_indent}    ScreenPreferenceBitrateScale(video_degradation_preference_)));"
+        f"{lm_indent}    tier.maximum_kbps_60 * scale * ScreenQualityBitrateScale(video_quality_)));"
     )
     updated = replace_exact_once(
         updated,
         limits_max_pattern,
         limits_max_replacement,
-        description="scale GetBitrateLimits maximum bitrate by quality and preference",
+        description="scale GetBitrateLimits maximum bitrate by video quality",
         path=path,
     )
 
@@ -724,7 +746,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
     get_res_replacement = (
         f"{gr_indent}int64_t estimated_pixels = max_pixels;\n"
         f"{gr_indent}// Preserve native desktop resolution across all degradation preferences;\n"
-        f"{gr_indent}// quality and preference settings control bitrate, QP, and FPS policy instead.\n"
+        f"{gr_indent}// video quality controls bitrate scaling and QP instead of downscaling pixels.\n"
         f"{gr_indent}if (video_content_type_ != {screen_content_enum} &&\n"
         f"{gr_indent}    video_degradation_preference_ != {pref_prefix}MaintainResolution) {{\n"
         f"{camera_branch}\n"
@@ -735,7 +757,33 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         get_res_pattern,
         get_res_replacement,
-        description="preserve native ScreenContent resolution across all degradation preferences",
+        description="preserve native ScreenContent resolution in GetResolution",
+        path=path,
+    )
+
+    # 5g: Block encode-time & bandwidth step-down resolution downgrades in GetNextLowerResolution.
+    next_lower_pattern = (
+        r"std::pair<int, int> ResolutionAdapter::GetNextLowerResolution\(int current_w,\n"
+        r"[ \t]*int current_h,\n"
+        r"[ \t]*int source_w,\n"
+        r"[ \t]*int source_h\) \{\n"
+        r"[ \t]*auto limits = GetBitrateLimits\(\);"
+    )
+    next_lower_replacement = (
+        "std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,\n"
+        "                                                              int current_h,\n"
+        "                                                              int source_w,\n"
+        "                                                              int source_h) {\n"
+        f"  if (video_content_type_ == {screen_content_enum}) {{\n"
+        "    return {-1, -1};\n"
+        "  }\n"
+        "  auto limits = GetBitrateLimits();"
+    )
+    updated = replace_exact_once(
+        updated,
+        next_lower_pattern,
+        next_lower_replacement,
+        description="disable ScreenContent step-down resolution downgrade in GetNextLowerResolution",
         path=path,
     )
 
@@ -743,11 +791,130 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         [
             "ScreenQualityBitrateScale(MiniRtcVideoQuality quality)",
-            "ScreenPreferenceBitrateScale(MiniRtcVideoDegradationPreference preference)",
             "Preserve native desktop resolution across all degradation preferences",
+            f"if (video_content_type_ == {screen_content_enum}) {{\n    return {{-1, -1}};",
         ],
         path=path,
         description="resolution_adapter native resolution lock and bitrate scaling",
+    )
+    write_text_preserve_eol(path, updated, eol)
+    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    return path
+
+
+def patch_desktop_startup(src_dir: Path) -> Path | None:
+    """Patch 6: Disable v1.7.13 DesktopStartup initial pixel caps (270p/360p/540p)."""
+    path = src_dir / "transport/desktop_startup.h"
+    if not path.is_file():
+        print(f"[INFO] Skipping {path} (not present in this older MiniRTC revision)")
+        return None
+
+    text, eol = read_text_preserve_eol(path)
+    pattern = (
+        r"(?P<indent>[ \t]*)static Limit InitialLimit\(bool relay, int64_t bps, int64_t rtt_ms\) \{\n"
+        r"(?:.*?\n)*?"
+        r"[ \t]*return \{\};\n"
+        r"[ \t]*\}"
+    )
+    match = re.search(pattern, text)
+    if not match:
+        raise PatchError(
+            f"[{path}] Could not locate DesktopStartup::InitialLimit method."
+        )
+    indent = match.group("indent")
+    replacement = (
+        f"{indent}static Limit InitialLimit(bool relay, int64_t bps, int64_t rtt_ms) {{\n"
+        f"{indent}  // Preserve native desktop resolution on startup even at 300 kbps / relay / high RTT.\n"
+        f"{indent}  (void)relay;\n"
+        f"{indent}  (void)bps;\n"
+        f"{indent}  (void)rtt_ms;\n"
+        f"{indent}  return {{}};\n"
+        f"{indent}}}"
+    )
+    updated = replace_exact_once(
+        text,
+        pattern,
+        replacement,
+        description="disable DesktopStartup::InitialLimit pixel cap",
+        path=path,
+    )
+
+    stepdown_pattern = (
+        r"(?P<indent>[ \t]*)void StepDown\(Limit current\) \{\n"
+        r"(?:.*?\n)*?"
+        r"[ \t]*retry = false;\n"
+        r"[ \t]*\}"
+    )
+    sd_match = re.search(stepdown_pattern, updated)
+    if not sd_match:
+        raise PatchError(
+            f"[{path}] Could not locate DesktopStartup::StepDown method."
+        )
+    sd_indent = sd_match.group("indent")
+    stepdown_replacement = (
+        f"{sd_indent}void StepDown(Limit current) {{\n"
+        f"{sd_indent}  // Preserve native desktop resolution across startup retries.\n"
+        f"{sd_indent}  (void)current;\n"
+        f"{sd_indent}  ++retries;\n"
+        f"{sd_indent}  retry = false;\n"
+        f"{sd_indent}}}"
+    )
+    updated = replace_exact_once(
+        updated,
+        stepdown_pattern,
+        stepdown_replacement,
+        description="disable DesktopStartup::StepDown pixel downscale",
+        path=path,
+    )
+    assert_contains(
+        updated,
+        [
+            "Preserve native desktop resolution on startup",
+            "Preserve native desktop resolution across startup retries",
+            "(void)relay;",
+            "(void)current;",
+        ],
+        path=path,
+        description="desktop_startup native resolution lock",
+    )
+    write_text_preserve_eol(path, updated, eol)
+    print(f"[OK] Patched {path}")
+    return path
+
+
+def patch_ice_transport_controller(src_dir: Path) -> Path:
+    """Patch 7: Disable keyframe byte-budget resolution downscaling in Balanced mode."""
+    path = src_dir / "transport/ice_transport_controller.cpp"
+    text, eol = read_text_preserve_eol(path)
+    screen_content_enum = detect_screen_content_enum(text, path)
+    pref_prefix = degradation_pref_prefix(screen_content_enum)
+
+    pattern = (
+        r"bool UsesKeyframeSizeBudget\(const MediaCodecConfig& config\) \{\n"
+        r"[ \t]*return config\.video_content_type == " + re.escape(screen_content_enum) + r" &&\n"
+        r"[ \t]*config\.video_degradation_preference !=\n"
+        r"[ \t]*" + re.escape(pref_prefix) + r"MaintainResolution;\n"
+        r"\}"
+    )
+    replacement = (
+        "bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {\n"
+        "  // Never shrink desktop resolution when a native 2K/4K IDR exceeds a small byte budget.\n"
+        "  (void)config;\n"
+        "  return false;\n"
+        "}"
+    )
+    updated = replace_exact_once(
+        text,
+        pattern,
+        replacement,
+        description="disable keyframe size-budget resolution downscaling",
+        path=path,
+    )
+    assert_contains(
+        updated,
+        ["Never shrink desktop resolution when a native 2K/4K IDR exceeds a small byte budget", "return false;"],
+        path=path,
+        description="ice_transport_controller UsesKeyframeSizeBudget disable",
     )
     write_text_preserve_eol(path, updated, eol)
     print(f"[OK] Patched {path} (enum={screen_content_enum})")
@@ -798,6 +965,8 @@ def main() -> int:
         patch_amf_video_encoder(src_dir)
         patch_video_bitrate_tiers(src_dir)
         patch_resolution_adapter(src_dir)
+        patch_desktop_startup(src_dir)
+        patch_ice_transport_controller(src_dir)
         print_git_diff(minirtc_dir)
     except PatchError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

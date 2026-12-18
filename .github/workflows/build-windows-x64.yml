@@ -7,12 +7,12 @@ on:
         description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
         required: false
         type: string
-        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
       minirtc_ref:
         description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
         required: false
         type: string
-        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
         required: false
@@ -29,12 +29,12 @@ on:
         description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
         required: false
         type: string
-        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
       minirtc_ref:
         description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
         required: false
         type: string
-        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
         required: false
@@ -63,8 +63,8 @@ jobs:
       XMAKE_MIN_VERSION: "3.1.1"
       XMAKE_GLOBALDIR: D:\xmake_global
       AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
-      CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
-      MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
+      CROSSDESK_REF: ${{ inputs.crossdesk_ref || 'e10806879d98e4dab6cf82ce910d45b57b2c1ab5' }}
+      MINIRTC_REF: ${{ inputs.minirtc_ref || 'ba4208abda6dd286676116e4a03407be6508195f' }}
       UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
       INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
       PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
@@ -176,7 +176,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { $baseVersion = "" }
             }
             if ([string]::IsNullOrWhiteSpace($baseVersion)) {
-              $baseVersion = "1.7.11"
+              $baseVersion = "1.7.13"
             }
             $baseVersion = $baseVersion.TrimStart("v")
             $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
@@ -372,9 +372,9 @@ jobs:
             "",
             "### 已应用的 MiniRTC 补丁",
             "1. **阻止桌面静止 1 秒后回退 WMF**（``windows_capture_encoder.cpp``）：屏幕内容（``ScreenContent``）或原生 AMD AMF 模式下静止无新采集纹理时保持零拷贝 AMF 编码器。",
-            "2. **修复兜底 WMF ``AMDh265Encoder`` 画质与低码率锁死**（``wmf_video_encoder.cpp``）：将 ``ScreenContent`` 模式 ``QualityVsSpeed`` 从 ``0`` 提高至 ``60``；当编码器不支持动态修改码率/缓冲时为 ``initial_bps`` 设置 ``6 Mbps`` 保底下限。",
-            "3. **优化原生 AMD AMF HEVC 静态画质与码率峰值**（``amf_video_encoder.cpp``）：优先使用 ``LATENCY_CONSTRAINED_VBR``、将动态 ``PEAK_BITRATE`` 超调收紧至 ``1.2x``、按画面偏好自动设置 ``MAX_QP_I/P``（画质优先 ``32/34``、均衡 ``34/38``、流畅优先 ``36/42``），并关闭 ``VBAQ`` 与严格 ``ENFORCE_HRD``。",
-            "4. **下调高分辨率码率上限并锁定原生分辨率**（``video_bitrate.cpp`` / ``resolution_adapter.cpp``）：将 60fps 基准上限调整为 ``720p=6M`` / ``1080p=12M`` / ``2K=24M`` / ``4K=48M``；禁止「画面质量（高/中/低）」与「画面偏好（画质优先/均衡/流畅优先）」自动缩小分辨率，改为按倍率动态调节码率（画质 ``1.0x / 0.6x / 0.35x`` × 偏好 ``1.0x / 0.75x / 0.55x``）。",
+            "2. **修复兜底 WMF ``AMDh265Encoder`` 画质与低码率锁死**（``wmf_video_encoder.cpp``）：将 ``ScreenContent`` 模式 ``QualityVsSpeed`` 从 ``0`` 提高至 ``60``（保留 Intel Quick Sync 策略）；当编码器不支持动态修改码率/缓冲时为 ``initial_bps`` 设置 ``6 Mbps`` 保底下限。",
+            "3. **优化原生 AMD AMF HEVC 静态画质与码率硬上限**（``amf_video_encoder.cpp``）：使用 ``LATENCY_CONSTRAINED_VBR`` + ``1.2x`` 峰值限制 + ``1s VBV`` + ``ENFORCE_HRD=true``，关闭 ``VBAQ``，并按实时码率像素密度动态调整 ``MAX_QP_I/P``（高 ``32/35``、中 ``34/40``、低 ``36/45``），避免低/中画质下 QP 覆盖码率上限。",
+            "4. **全路径锁定原生分辨率并按画面质量控码率**（``video_bitrate.cpp`` / ``resolution_adapter.cpp`` / ``desktop_startup.h`` / ``ice_transport_controller.cpp``）：60fps 基准上限 ``720p=6M / 1080p=12M / 2K=24M / 4K=48M``；封堵冷启动像素封顶（``DesktopStartup``）、IDR 字节预算降分辨（``UsesKeyframeSizeBudget``）与编码耗时/带宽逐级降分辨（``GetNextLowerResolution``）；移除 ``Balanced`` 隐式 ``0.75x`` 折扣，由「画面质量」直接按 ``高 1.00x / 中 0.55x / 低 0.30x`` 控制码率。",
             "",
             "### SHA-256 校验值",
             '```text',

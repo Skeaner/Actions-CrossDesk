@@ -7,12 +7,12 @@ on:
         description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
         required: false
         type: string
-        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
       minirtc_ref:
         description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
         required: false
         type: string
-        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
         required: false
@@ -29,12 +29,12 @@ on:
         description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
         required: false
         type: string
-        default: "9d5711e147307f017d15ecea99cb42a3d1d8b8ec"
+        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
       minirtc_ref:
         description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
         required: false
         type: string
-        default: "42714ba975bd7ae32c0d3996769f45a19f37150a"
+        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
         required: false
@@ -60,8 +60,8 @@ jobs:
     runs-on: macos-26
     env:
       XMAKE_MIN_VERSION: "3.1.1"
-      CROSSDESK_REF: ${{ inputs.crossdesk_ref || '9d5711e147307f017d15ecea99cb42a3d1d8b8ec' }}
-      MINIRTC_REF: ${{ inputs.minirtc_ref || '42714ba975bd7ae32c0d3996769f45a19f37150a' }}
+      CROSSDESK_REF: ${{ inputs.crossdesk_ref || 'e10806879d98e4dab6cf82ce910d45b57b2c1ab5' }}
+      MINIRTC_REF: ${{ inputs.minirtc_ref || 'ba4208abda6dd286676116e4a03407be6508195f' }}
       UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
       MACOS_PKG: CrossDesk-macos-arm64-amf-fix.pkg
       RELEASE_DIR: release-assets
@@ -160,7 +160,7 @@ jobs:
               BASE_VERSION="$(echo "${BASE_VERSION}" | xargs)"
             fi
             if [[ -z "${BASE_VERSION}" ]]; then
-              BASE_VERSION="1.7.11"
+              BASE_VERSION="1.7.13"
             fi
             BASE_VERSION="${BASE_VERSION#v}"
             BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
@@ -272,7 +272,7 @@ jobs:
             echo "- **MiniRTC**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
             echo ""
             echo "### 已生效的 MiniRTC 补丁（macOS）"
-            echo "- **下调高分辨率码率上限并锁定原生分辨率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；「画面质量（高/中/低）」与「画面偏好（画质优先/均衡/流畅优先）」不再缩小分辨率，改为按倍率调节码率与帧率策略。"
+            echo "- **全路径锁定原生分辨率并按画面质量控码率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\` / \`desktop_startup.h\` / \`ice_transport_controller.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；封堵冷启动像素封顶、IDR 字节预算降分辨及编码耗时/带宽逐级降分辨；由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节目标与上限码率。"
             echo ""
             echo "### SHA-256 校验值"
             echo '```text'
