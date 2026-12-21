@@ -47,6 +47,7 @@
 | `scripts/update_baseline.py` | 双端构建成功后回写 `upstream-baseline.json`、`HANDOFF.md` 与 `README.md` 中的上游基线 commit ID |
 | `scripts/patch_minirtc.py` | MiniRTC C++ 源码自动打补丁、锚点后置校验与 `git diff` 输出脚本（10 项补丁，仅精准适配当前最新上游版本） |
 | `scripts/patch_crossdesk_macos.py` | CrossDesk macOS `ScreenCaptureKit` 空 `dirtyRects` 静态去重补丁脚本（仅 macOS 构建流执行） |
+| `scripts/patch_crossdesk_lan_presence.py` | CrossDesk IP 直连（LAN）设备实时在线状态监测补丁脚本（Windows x64 与 macOS arm64 双端构建流均执行） |
 | `README.md` | 面向使用者的项目说明、使用方法、产物说明与「画面质量」码率对照表 |
 | `HANDOFF.md` | 本文件（新会话交接记录） |
 
@@ -122,6 +123,16 @@
 ### 补丁 11（独立脚本 `scripts/patch_crossdesk_macos.py`）：`crossdesk/apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`
 - **目的**：过滤 macOS `ScreenCaptureKit` 真正无画面变化时的空/`CGRectZero` 重复帧（与 Windows DXGI 1 fps 静态行为对齐）。
 - **修改**：在 `didOutputSampleBuffer` 使用 `CGRectMakeWithDictionaryRepresentation` 解析 `SCStreamFrameInfoDirtyRects` 并检查 `!CGRectIsEmpty(rect)`（同时识别空数组与 `CGRectZero`），在无非空脏区且已收到首帧且非挂起恢复时在 `OnNewCVPixelBuffer` 直接跳过重复帧，交由既有的 `CheckCaptureHealth` 1 fps 保活定时器发送 `idle_image_`（诊断统计降级为 `LOG_DEBUG` 避免刷屏；若 `dirty_rects == nil` 保守放行）。实测若 Mac 上存在 ~34×46 px 级别的状态栏动画/录屏指示图标按 30 Hz 持续重绘，则静态帧率维持 ~30–40 fps 属真实脏区推送（静态码率仅 ~127 kbps）。
+
+### 补丁 12（独立脚本 `scripts/patch_crossdesk_lan_presence.py`）：IP 直连（LAN）实时在线状态监测（Windows & macOS 双端）
+- **目的**：修复上游 IP 直连近期连接卡片（`main_window.slint` 硬编码 `connection.lan ||`）与悬浮弹窗永久显示在线的问题，实现对 IP 直连设备与多设备墙（DeskHub）LAN 设备的实时在线监测，且完全兼容所有官方未改版被控端。
+- **修改**：
+  - 新增 `apps/desktop/src/network/lan/lan_presence_monitor.h` / `.cpp`（由 `apps/desktop/xmake/targets.lua` 通配规则 `network/lan/*.cpp` 自动编入 `target("gui")`，Pimpl 隔离避免 Windows 头文件宏污染）：
+    - 独立 `asio::io_context` 单 IO 线程 + 2 线程非阻塞 DNS 解析池（20s 域名缓存合并同域名多端口解析，`.local` 支持 `lan::QueryLocalName` mDNS 回退，双栈 IPv4/IPv6 交替 250ms 错峰探测，单目标 2.5s 总超时，全局最大 6 并发）；
+    - 采用 **TCP + TLS 1.3 握手验证自签名证书**（`depth=0`、自签名、SSL Server、`KU_DIGITAL_SIGNATURE`、`CN="CrossDesk LAN"` 或指纹匹配，不依赖 Roughtime 校时），验证后**在 HTTP/WebSocket Upgrade 之前立即断开**，被控端不创建 `lan::Session`、不写日志、不触发 `DeviceAuthLimiter` 密码限流，同时可过滤 FRP 死后端与非 CrossDesk 服务误报；
+    - 已连接会话直接标在线；`在线 → 离线` 遇拒连/TLS 失败立即生效，纯超时在 `500ms` 后自动复核一次防抖；窗口最小化/隐藏或切至 ID 模式时自动停探（0 后台流量），恢复可见/切换模式/会话断开时立即触发一轮探测（常驻可见时每 15 秒一轮）；
+  - 修改 `gui_runtime.h`、`lan_runtime.cpp`、`gui_application.cpp`：延迟初始化 `lan_presence_`（`unattended_host_` 后台服务不启动线程），在 `BeginShutdown()` 停止并在 `SyncMainWindow()` / `SyncGallery()` / `GalleryAction()` 接入实时状态，保持在线/已连接设备自动置顶排序；
+  - 修改 `apps/desktop/src/gui/ui/main_window.slint`：移除卡片 `available` 与悬浮 `DetailPopup` 中的 `connection.lan ||` / `self.recent.lan ||` 硬编码，保留 `LAN` 标识并实时显示 `LAN · 在线`（绿点亮卡）与 `LAN · 离线`（灰点灰卡，仍支持手动点击重试）。
 
 ### 当前客户端「画面质量」实效对照表（60fps，30fps 自动减半，全程原生分辨率）
 

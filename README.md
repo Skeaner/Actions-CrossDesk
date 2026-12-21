@@ -16,6 +16,7 @@
 │   ├── check_upstream_release.py     # 上游 CrossDesk Release 与子模块 MiniRTC commit 自动解析与去重脚本
 │   ├── update_baseline.py            # 双端构建通过后回写上游基线 commit ID 的脚本
 │   ├── patch_crossdesk_macos.py      # CrossDesk macOS ScreenCaptureKit 静态空脏区去重补丁脚本
+│   ├── patch_crossdesk_lan_presence.py # CrossDesk IP 直连（LAN）设备实时在线监测补丁脚本（双端通用）
 │   └── patch_minirtc.py              # MiniRTC C++ 源码自动补丁与锚点校验脚本（精准适配当前最新上游版本）
 ├── upstream-baseline.json            # 最近一次双端构建验证通过的上游版本与 commit ID 记录（自动维护）
 ├── HANDOFF.md                        # 项目架构、补丁明细与历史踩坑交接记录（便于新会话快速恢复上下文）
@@ -56,6 +57,12 @@
 ### CrossDesk macOS 采集端补丁（`scripts/patch_crossdesk_macos.py`）
 
 - **过滤 `ScreenCaptureKit` 静止空脏区帧**（`apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`）：在 `didOutputSampleBuffer` 使用 `CGRectMakeWithDictionaryRepresentation` 解析 `SCStreamFrameInfoDirtyRects` 并逐项检查 `!CGRectIsEmpty(rect)`（同时识别空数组与 `CGRectZero`），在静止无脏区且已完成首帧接收时跳过冗余重复帧，交由 CrossDesk 既有的 `CheckCaptureHealth` 1 fps 保活定时器维持静止画面（若系统省略 `dirtyRects` 键即 `nil` 时保守放行；`LOG_DEBUG` 下每 10 秒输出一次脏区统计）。
+
+### CrossDesk IP 直连实时在线监测补丁（`scripts/patch_crossdesk_lan_presence.py`）
+
+- **IP 直连（LAN）设备实时在线状态监测**（Windows x64 & macOS arm64 双端生效）：
+  - 新增独立异步探测模块 `apps/desktop/src/network/lan/lan_presence_monitor.h/.cpp`：在主窗口可见且处于「IP 直连」或打开「多设备墙」时，每 **15 秒** 对列表中的 LAN 设备执行 **TCP + TLS 1.3 自签名证书握手探活**（验证 `CrossDesk LAN` 证书后在 WebSocket 升级前立即断开，不创建被控端会话、不触发密码限流、兼容全部官方未改版被控端，且可避免 FRP 死后端误报）；同域名多端口共享 20s 非阻塞 DNS 缓存，支持双栈 IPv4/IPv6 与 `.local` mDNS 回退；窗口最小化/隐藏或切回 ID 模式时自动停止探测（零后台流量）。
+  - 修改 `gui_runtime.h` / `lan_runtime.cpp` / `gui_application.cpp` / `main_window.slint`：移除 IP 直连卡片与悬浮详情窗的永久在线硬编码，保留 `LAN` 标识并实时区分 **`LAN · 在线`**（绿点亮卡）与 **`LAN · 离线`**（灰点灰卡，仍允许点击重试），在线设备自动置顶排序。
 
 ---
 
