@@ -48,8 +48,8 @@
    - 将 `EncoderSampleClock::Next()` 相邻帧 PTS 跳变上限封顶为 `167 ms`（输出帧保留原始 `CapturedTimestamp()`），防止桌面静置数秒后排空硬件 VBV 桶导致滚动首秒突发冲高。
 9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`，旧版无 `ConfigureDesktopBuffer` 时自动跳过）
    - 将上游已用于 NVENC H.264/H.265 的 `167 ms` VBV 漏桶（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与 `≥30 fps` 输入帧率下限扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
-10. **抑制 macOS VideoToolbox 滚屏码率冲高**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
-    - 对 Apple Silicon HEVC 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP` 逐帧漏桶闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：在 `NextFrameQp` 中每帧实时汇入已完成编码字节并按目标码率漏水，超预算时按 HEVC 量化规律 `ceil(6 * log2(pressure))` 单帧一步跳升 QP（桶高负载时立即拉至 `42/47`），并将静态 QP 下限（`floor`）设为 `28~32`（兼顾 Retina 文字锐利与防滚屏首帧爆码率）。
+10. **抑制 macOS VideoToolbox 滚屏码率冲高并消除起动模糊**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
+    - 对 Apple Silicon HEVC 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP` 解耦 R-Q 闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：为每帧记录实际编码 QP 并在回调中无锁回传 `(completed_qp, completed_bytes)`，直接按 HEVC 量化规律估算均衡 `base_qp_`（消除在途异步帧重复计数与 IDR 干扰），漏桶仅施加有界比例泄压惩罚（最高 `+3.5 QP`，绝不把起动瞬间砸到 QP 47–51），配合动态活跃帧率跟踪与快速比例回落，兼顾防滚屏爆码率与起动即清晰（静态 `floor = 28~32`）。
     - 引入独立单调编码时间轴，将传给 `VTCompressionSessionEncodeFrame` 的静止 PTS 间隔封顶为 `167 ms` 并显式传入帧时长，同时在 `FrameCallbackContext` 中保留真实 `captured_timestamp` 写回输出帧。
     - 为 `SetInputFrameRate` 增加 `≥30 fps` 下限（对齐 NVENC），并在 `v1.7.13-1` 的 `Balanced` 模式下恢复 `limit_desktop_refresh_`。
 

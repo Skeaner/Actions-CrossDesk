@@ -107,12 +107,15 @@
 - **修改**：在 `InitBackend` / `ReconfigureRate` 对所有 `ScreenContent` 编码器应用 `ConfigureDesktopBuffer`（167 ms VBV），并将 `SupportsInputFrameRateUpdates` / `PrefersAdmissionFrameRate` / `SetInputFrameRate`（≥30 fps）扩展到 AV1，同时保持 `0..51` `maxQP` 仅限 H.264/H.265。
 
 ### 补丁 10：`src/media/video/encode/video_toolbox/video_toolbox_encoder.mm`
-- **目的**：彻底压制 Apple Silicon macOS VideoToolbox HEVC 滚屏码率冲高（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
+- **目的**：彻底压制 Apple Silicon macOS VideoToolbox HEVC 滚屏码率冲高，同时消除起动瞬间 1–2 秒 QP 过冲模糊（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
 - **修改**：
-  - 自动补充 `#include <cmath>`（供 `std::log2` / `std::ceil` 使用）；
+  - 自动补充 `#include <cmath>`（供 `std::log2` / `std::lround` 使用）；
   - 在 `ResetEncodeResolution` 中对 `hevc_ + low_latency` 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP`（并解除 `narrow` 极低码率门控，避免 `MinAllowedFrameQP` / `DataRateLimits` 被 Apple 低延迟固件忽略）；
-  - 升级 `NextFrameQp` 为**逐帧漏桶 + 对数瞬跳闭环**：每帧立即消费 `window_encoded_bytes_` / `window_encoded_frames_` 维护 `bucket_bytes_` 漏桶（彻底消除异步管线漏检与 250 ms 窗口滞后），超预算时按 `ceil(6.0 * log2(pressure))` 单帧一步拉升 QP（高桶压直接触发 `42 / 47` 紧急保底），预算恒定锚定活跃运动帧率，静态 QP 下限 `floor` 提高至 `28..32` 消除 2880×1800 首帧爆码率；
-  - `FrameCallbackContext` 保存真实 `captured_timestamp` 并在 `HandleEncodedSampleBuffer` 写回输出帧；
+  - 升级 `NextFrameQp` 为**解耦 `(encoded_qp, bytes)` R-Q 均衡估算 + 有界比例漏桶闭环**：
+    - `FrameCallbackContext` 记录该帧实际使用的 `encoded_qp` 与真实 `captured_timestamp`，`HandleEncodedSampleBuffer` 通过单原子 `last_delta_feedback_` 无锁回传 `(completed_qp, completed_bytes)`（IDR 帧不污染 P 帧 R-Q 估算且对漏桶仅半权重计入）；
+    - 按 `implied_qp = completed_qp + slope * log2(completed_bytes / budget)`（上行 `slope=5.0`、下行 `slope=6.0`）直接估算当前场景真实均衡 `base_qp_`，彻底消除异步在途帧重复累加与漏桶双积分风车效应（不再把起动首帧砸到 QP 47–51）；
+    - 漏桶仅作为**无积分、有界比例惩罚**叠加到输出 QP（`bucket_ratio > 2.0` 时 `min(3.5, 1.5 * log2(bucket_ratio / 2.0))`，绝不累加进 `base_qp_`），且 `implied_qp` 天然抵消该惩罚，桶泄空后画质瞬时恢复，同时过冲/停止运动时按比例快速回落（不再受 `-1 QP / 3 帧` 与 `0.75` 死区拖慢 1–2 秒）；
+    - 追踪平滑实际采集帧率 `active_fps_`（范围 `[min(30, max_fps_), max_fps_]`，快升慢降），在 macOS SCK 实际输出 30–40 fps 时充分利用全部目标码率（比锁死 60 fps 预算多 ~5 QP 清晰度），静态 QP 下限保持 `floor = 28..32`；
   - 引入单调编码时间轴 `encoder_pts_us_`，将相邻帧间隔封顶为 `167 ms` 并显式传入 `frame_duration` 给 `VTCompressionSessionEncodeFrame`；
   - `SetInputFrameRate` 增加 `std::min(30, max_fps_)` 下限（对齐 NVENC）；
   - 移除 `limit_desktop_refresh_` 对 `MaintainResolution` 的过时门控，使其在 `v1.7.13-1` 的 `Balanced` 模式下恢复生效。
@@ -146,7 +149,7 @@
 6. **「静止→滚动」首秒码率冲高回落的三端关键知识点**：
    - `AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE` 在 AMF SDK 中是**静态属性**（`Init()` 后不可改），需在 `Configure()` 设小（~200 ms）并配合动态属性 `AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE` 在 `SetTargetBitrate()` 同步收紧；
    - `AmfVideoEncoder` 上游漏写 `PrefersAdmissionFrameRate() = true`，会导致静止 1 fps 期间把 AMF 帧率改成 1 fps；
-   - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），且 Apple Silicon `EnableLowLatencyRateControl` 会忽略 `DataRateLimits` 与 `MinAllowedFrameQP`；必须使用 `kVTEncodeFrameOptionKey_BaseFrameQP` 逐帧漏桶 + `ceil(6 * log2(pressure))` 对数瞬跳闭环（`floor 28..32`，且别漏了 `#include <cmath>`；旧版 `floor 22` + 250 ms `+2/+4` 慢步进在 2880×1800 滚屏下仍会冲到 79 Mbps）；同时解析 `SCStreamFrameInfoDirtyRects` 的 `CGRectIsEmpty` 过滤 `CGRectZero` 静止帧（注意如果实测 `dirty=293 sample=34x46`，说明是 macOS 本机有 17×23 pt Retina 小图标按 30 Hz 刷新而非采集器误报）；
+   - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），且 Apple Silicon `EnableLowLatencyRateControl` 会忽略 `DataRateLimits` 与 `MinAllowedFrameQP`；必须使用 `kVTEncodeFrameOptionKey_BaseFrameQP` **解耦 `(encoded_qp, bytes)` R-Q 均衡闭环 + 有界比例漏桶惩罚**（`floor 28..32`，且别漏了 `#include <cmath>`）：切忌在 `bucket_ratio > 2.5` 时每帧对 `frame_qp_` 累加 `+jump` 或硬拉 `42/47`（会产生双积分风车效应和在途帧重复计数，把滚屏起动瞬间砸到 QP 51 并因 `-1 QP / 3 帧` 拖成 1–2 秒极度模糊）；同时解析 `SCStreamFrameInfoDirtyRects` 的 `CGRectIsEmpty` 过滤 `CGRectZero` 静止帧（注意如果实测 `dirty=293 sample=34x46`，说明是 macOS 本机有 17×23 pt Retina 小图标按 30 Hz 刷新而非采集器误报）；
    - **NVENC AV1** 的 QP 范围是 `0..255` 而非 `0..51`，扩展桌面 VBV / 帧率下限时切勿把 H.264/H.265 的 `maxQP=45/46` 套到 AV1。
 7. **上游演进导致 `patch_minirtc.py` 报错时的标准排查流程**：
    - 拉取报错日志中显示的 `CROSSDESK_REF` 与 `MINIRTC_REF` 到临时目录，对照 `scripts/patch_minirtc.py` 对应函数的正则锚点检查上游源码改动；
