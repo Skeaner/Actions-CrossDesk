@@ -65,9 +65,9 @@
 
 | 组件 | 已验证版本 / Commit SHA |
 | :--- | :--- |
-| **上游 Release** | `v1.7.13-1`（适配 Tag：`v1.7.13-1-amf-fix`） |
-| **CrossDesk** | `e10806879d98e4dab6cf82ce910d45b57b2c1ab5` |
-| **MiniRTC（子模块）** | `ba4208abda6dd286676116e4a03407be6508195f` |
+| **上游 Release** | `v1.7.13-4-20261221`（适配 Tag：`v1.7.13-4-20261221-amf-fix`） |
+| **CrossDesk** | `0fb3dc99f1ac5d9f665a0e192d2375912cec385a` |
+| **MiniRTC（子模块）** | `c21198257bff6e130f572de8a326f3860ba0b75c` |
 
 ### 1. 自动检测上游新 Release、构建并自动回写基线与 Tag（推荐）
 
