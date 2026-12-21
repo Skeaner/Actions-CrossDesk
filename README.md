@@ -13,9 +13,11 @@
 │   ├── build-macos-arm64.yml         # macOS Apple Silicon (arm64) .pkg 构建与发布（支持手动 & workflow_call）
 │   └── watch-upstream-release.yml    # 每 6 小时自动检测上游新 Release，并行构建双平台并统一发布
 ├── scripts/
-│   ├── check_upstream_release.py     # 上游 CrossDesk Release 筛选、去重与 MiniRTC 最新 commit 解析脚本
+│   ├── check_upstream_release.py     # 上游 CrossDesk Release 与子模块 MiniRTC commit 自动解析与去重脚本
+│   ├── update_baseline.py            # 双端构建通过后回写上游基线 commit ID 的脚本
 │   ├── patch_crossdesk_macos.py      # CrossDesk macOS ScreenCaptureKit 静态空脏区去重补丁脚本
-│   └── patch_minirtc.py              # MiniRTC C++ 源码自动补丁与锚点校验脚本
+│   └── patch_minirtc.py              # MiniRTC C++ 源码自动补丁与锚点校验脚本（精准适配当前最新上游版本）
+├── upstream-baseline.json            # 最近一次双端构建验证通过的上游版本与 commit ID 记录（自动维护）
 ├── HANDOFF.md                        # 项目架构、补丁明细与历史踩坑交接记录（便于新会话快速恢复上下文）
 └── README.md                         # 项目说明文档
 ```
@@ -24,7 +26,7 @@
 
 ## 补丁说明（`scripts/patch_minirtc.py`）
 
-构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 10 个核心文件执行精确锚点替换并打印 `git diff`（同时兼容新旧 MiniRTC 枚举命名与文件路径；若任意必选锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
+构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 10 个核心文件执行精确锚点替换并打印 `git diff`（仅精准适配当前最新上游子模块版本，历史适配版本由本仓库 Git Tag 固化；若任意锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
 
 1. **阻止桌面静止 1 秒后回退到 WMF 编码器**（`media/video/encode/wmf/windows_capture_encoder.cpp`）
    - 在 `ScreenContent` 或原生 AMD AMF 模式下跳过 1 秒无新 D3D11 NV12 采集纹理触发的 `RestoreDefault` 回退，保持零拷贝 `AMD AMF (H.265)` 编码器持续工作。
@@ -35,19 +37,19 @@
    - 在 `H.265 + ScreenContent` 模式下优先使用 `LATENCY_CONSTRAINED_VBR`（失败自动回退 CBR），将动态 `PEAK_BITRATE` 收紧至 `1.05x`（受 `max_bitrate` 约束），静态 `VBV_BUFFER_SIZE` 收紧至约 `200 ms`（`bitrate / 5`），增加动态单帧上限 `AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE`（`Configure` 与 `SetTargetBitrate` 同步更新），开启 `ENFORCE_HRD`（仅在 VBR_LAT 下）并关闭 `ENABLE_VBAQ`。
    - 补齐 `PrefersAdmissionFrameRate() = true` 并在 `SetInputFrameRate` 施加 `≥30 fps` 桌面下限，防止静止 1 fps 把 AMF 编码帧率压至 1 fps 引发滚动首秒爆码率。
    - 新增 `ApplyHevcScreenQp`：在初始化及每次动态调码率（`SetTargetBitrate`）时按实际码率像素密度自动切换 `MAX_QP_I / MAX_QP_P`（高密度 `32/35`、中密度 `34/40`、低密度 `36/45`），既保持高画质静态锐利，又防止中/低画质下固定 QP 顶穿目标码率。
-4. **下调高分辨率码率上限 & 禁止画面质量降分辨率**（`media/resolution_adapter/video_bitrate.cpp` 或旧版 `api/screen_bitrate.h`）
-   - 将 60fps 桌面基准码率上限从原版 `720p=10M / 1080p=20M / 2K=40M / 4K=64M` 调整为 **`720p=6M / 1080p=12M / 2K=24M / 4K=48M`**（推荐值 `4.8M / 9.6M / 19.2M / 38.4M`），并锁定 `MaxPixels` 始终返回完整原生分辨率。
+4. **下调高分辨率码率上限 & 禁止画面质量降分辨率**（`media/resolution_adapter/video_bitrate.cpp`）
+   - 将 60fps 桌面面积码率模型调整为线性包络（`1080p=12M / 2K≈21.3M / 2880×1800=30M / 4K=48M`，推荐值 `9.6M / 17.1M / 24M / 38.4M`），并锁定 `MaxPixels` 始终返回完整原生分辨率。
 5. **纯「画面质量」控码率 & 封堵逐级降分辨率**（`media/resolution_adapter/resolution_adapter.cpp`）
-   - 适配 CrossDesk `v1.7.13-1` 移除「画面偏好」并强制 `Balanced` 的改动：去掉 `Balanced` 的隐式 `0.75x` 折扣，改为由「画面质量」直接按 **`高 1.00x / 中 0.55x / 低 0.30x`** 缩放 `MaxMediaBitrate`、`ScreenMotionBudget` 与 `GetBitrateLimits`。
+   - 适配 CrossDesk `v1.7.13+` 移除「画面偏好」并强制 `Balanced` 的改动：由「画面质量」直接按 **`高 1.00x / 中 0.55x / 低 0.30x`** 缩放 `MaxMediaBitrate` 与 `FrameRateForBudget` 基准码率。
    - 锁定 `GetStartupResolution`、`GetResolution` 保持原生分辨率，并让 `GetNextLowerResolution` 在 `ScreenContent` 下直接返回 `{-1, -1}`，阻止编码耗时或带宽波动触发逐级降分辨。
-6. **封堵冷启动低分辨率封顶**（`transport/desktop_startup.h`，兼容旧版无此文件时自动跳过）
+6. **封堵冷启动低分辨率封顶**（`transport/desktop_startup.h`）
    - 禁用 `DesktopStartup::InitialLimit` 与 `DesktopStartup::StepDown` 在 300 kbps 冷启动、中继路径或高 RTT 下强行压至 `270p/360p/540p` 的逻辑。
 7. **禁用 IDR 字节预算降分辨率**（`transport/ice_transport_controller.cpp`）
    - 将 `UsesKeyframeSizeBudget` 固定返回 `false`，避免 2K/4K 静态文字关键帧超出单帧字节预算后被强制缩小分辨率重编。
 8. **封顶 Windows AMF / WMF 静止 PTS 跳变**（`media/video/encode/encoder_input_timing.h`）
    - 将 `EncoderSampleClock::Next()` 相邻帧 PTS 跳变上限封顶为 `167 ms`（输出帧保留原始 `CapturedTimestamp()`），防止桌面静置数秒后排空硬件 VBV 桶导致滚动首秒突发冲高。
-9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`，旧版无 `ConfigureDesktopBuffer` 时自动跳过）
-   - 将上游已用于 NVENC H.264/H.265 的 `167 ms` VBV 漏桶（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与 `≥30 fps` 输入帧率下限扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
+9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`）
+   - 将上游已用于 NVENC H.264/H.265 的桌面 VBV（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与输入帧率更新扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
 10. **抑制 macOS VideoToolbox 滚屏码率冲高并消除起动模糊**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
     - 对 Apple Silicon HEVC 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP` 解耦 R-Q 闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：为每帧记录实际编码 QP 并在回调中无锁回传 `(completed_qp, completed_bytes)`，直接按 HEVC 量化规律估算均衡 `base_qp_`（消除在途异步帧重复计数与 IDR 干扰），漏桶仅施加有界比例泄压惩罚（最高 `+3.5 QP`，绝不把起动瞬间砸到 QP 47–51），配合动态活跃帧率跟踪与快速比例回落，兼顾防滚屏爆码率与起动即清晰（静态 `floor = 28~32`）。
     - 引入独立单调编码时间轴，将传给 `VTCompressionSessionEncodeFrame` 的静止 PTS 间隔封顶为 `167 ms` 并显式传入帧时长，同时在 `FrameCallbackContext` 中保留真实 `captured_timestamp` 写回输出帧。
@@ -61,26 +63,28 @@
 
 ## 使用方法
 
-### 1. 自动检测上游新 Release（推荐）
+### 当前已验证上游基线（双端构建通过后自动更新）
 
-工作流 **Watch Upstream CrossDesk Release**（`.github/workflows/watch-upstream-release.yml`）默认 **每 6 小时**（`cron: "15 */6 * * *"`）自动执行一次，也可在 **Actions → Watch Upstream CrossDesk Release → Run workflow** 中手动触发：
+| 组件 | 已验证版本 / Commit SHA |
+| :--- | :--- |
+| **上游 Release** | `v1.7.13-1`（适配 Tag：`v1.7.13-1-amf-fix`） |
+| **CrossDesk** | `e10806879d98e4dab6cf82ce910d45b57b2c1ab5` |
+| **MiniRTC（子模块）** | `ba4208abda6dd286676116e4a03407be6508195f` |
 
-- 自动查询上游 `kunkundi/crossdesk` 正式桌面端 Release（自动过滤 `draft`、`prerelease`、滚动 `latest` 标签及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`）；
-- 以本仓库是否存在 `<上游ReleaseTag>-amf-fix`（例如 `v1.7.11-20261215-amf-fix`）作为无状态去重依据：已发布时仅跑 5 秒轻量检测即跳过，不消耗 Windows 构建配额；
-- 检测到新版本（或手动勾选 `force_build: true`）时，自动解析该上游 Release 对应的 **CrossDesk commit SHA** 以及 `kunkundi/minirtc` 默认分支的 **最新 commit SHA**，并行调用 `build-windows-x64.yml` 与 `build-macos-arm64.yml` 完成双平台构建，最后由 `publish-release` 统一汇总所有产物与 `SHA256SUMS.txt` 发布到同一个 GitHub Release（无需额外配置 PAT）。
+### 1. 自动检测上游新 Release、构建并自动回写基线与 Tag（推荐）
+
+工作流 **Watch Upstream CrossDesk Release**（`.github/workflows/watch-upstream-release.yml`）默认 **每 6 小时**（`cron: "15 */6 * * *"`）自动执行一次，也可在 **Actions → Watch Upstream CrossDesk Release → Run workflow** 中直接手动触发（**无需输入任何版本号**）：
+
+- 自动查询上游 `kunkundi/crossdesk` 最新正式桌面端 Release（自动过滤 `draft`、`prerelease`、滚动 `latest` 标签及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`）；
+- 以本仓库是否存在 `<上游ReleaseTag>-amf-fix`（例如 `v1.7.13-3-20261220-amf-fix`）作为无状态去重依据：已发布时仅跑 5 秒轻量检测即跳过；
+- 检测到新版本（或手动勾选 `force_build: true`）时，自动解析该上游 Release 对应的 **CrossDesk commit SHA** 以及该版本仓库内 `deps/submodules/minirtc` **实际锁定的子模块 commit SHA**，并行调用 `build-windows-x64.yml` 与 `build-macos-arm64.yml` 完成双平台构建；
+- **双端全部构建并校验成功后**，`publish-release` 自动运行 `scripts/update_baseline.py` 将已验证的 commit ID 回写到 `upstream-baseline.json`、`HANDOFF.md` 与 `README.md` 并提交到默认分支，随后在该提交上创建 `<上游ReleaseTag>-amf-fix` Tag（标记已适配该版本），最后统一发布双端产物与 `SHA256SUMS.txt` 到同一个 GitHub Release（无需额外配置 PAT）。
 
 ### 2. 手动触发单平台构建
 
-在 GitHub 仓库页面进入 **Actions → Build CrossDesk Windows x64** 或 **Build CrossDesk macOS arm64 → Run workflow**，可按需填写以下输入参数：
+在 GitHub 仓库页面进入 **Actions → Build CrossDesk Windows x64** 或 **Build CrossDesk macOS arm64 → Run workflow**，**无需填写任何版本号或 commit ID**，工作流会自动拉取上游最新正式桌面端 Release 及其锁定的 MiniRTC 子模块 commit 进行单端构建（仅提供可选 `publish_release` 开关；单平台手动构建不会修改默认分支基线或打适配 Tag）。
 
-| 参数 | 类型 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `crossdesk_ref` | string | `e10806879d98e4dab6cf82ce910d45b57b2c1ab5` | 上游 `kunkundi/crossdesk` 的 commit SHA、Tag 或分支 |
-| `minirtc_ref` | string | `ba4208abda6dd286676116e4a03407be6508195f` | 上游 `kunkundi/minirtc` 的 commit SHA、Tag 或分支 |
-| `publish_release` | boolean | `true` | 是否自动创建/更新 GitHub Release 并上传附件 |
-| `release_tag` | string | *(空)* | 自定义 Release Tag；留空时自动生成 `v<版本>-<日期>-amf-fix` |
-
-> **提示**：工作流需写入 Release，仓库设置需确保 **Settings → Actions → General → Workflow permissions** 允许 `GITHUB_TOKEN` 具有读写权限（或依赖工作流内已声明的 `permissions: contents: write`）。
+> **提示**：工作流需写入仓库提交、Tag 与 Release，仓库设置需确保 **Settings → Actions → General → Workflow permissions** 允许 `GITHUB_TOKEN` 具有读写权限，且默认分支未阻止 `github-actions[bot]` 推送。
 
 ### 3. 下载产物
 
@@ -112,11 +116,11 @@ CrossDesk `v1.7.13-1` 起已移除「画面偏好」选项，仅保留「画面�
 
 在 `60fps` 下各档位对应的码率上限与 AMD AMF HEVC 动态 `MAX_QP_I / P` 如下（调为 `30fps` 时码率自动减半）：
 
-| 画面质量 | 码率倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **高 (High)** | `1.00x` | `6.0 Mbps` | `12.0 Mbps` | `24.0 Mbps` | `48.0 Mbps` | `32 / 35` |
-| **中 (Medium)** | `0.55x` | `3.3 Mbps` | `6.6 Mbps` | `13.2 Mbps` | `26.4 Mbps` | `34 / 40` |
-| **低 (Low)** | `0.30x` | `1.8 Mbps` | `3.6 Mbps` | `7.2 Mbps` | `14.4 Mbps` | `36 / 45` |
+| 画面质量 | 码率倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 2880×1800 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **高 (High)** | `1.00x` | `5.3 Mbps` | `12.0 Mbps` | `21.3 Mbps` | `30.0 Mbps` | `48.0 Mbps` | `32 / 35` |
+| **中 (Medium)** | `0.55x` | `2.9 Mbps` | `6.6 Mbps` | `11.7 Mbps` | `16.5 Mbps` | `26.4 Mbps` | `34 / 40` |
+| **低 (Low)** | `0.30x` | `1.6 Mbps` | `3.6 Mbps` | `6.4 Mbps` | `9.0 Mbps` | `14.4 Mbps` | `36 / 45` |
 
 ---
 

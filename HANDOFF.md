@@ -16,7 +16,8 @@
    - **不新增额外的码率配置工作流输入项**（保持 workflow inputs 简洁）；
    - **Windows x64**：同时构建安装版（`CrossDesk-windows-x64-amf-fix-setup.exe`）和免安装便携版（`CrossDesk-windows-x64-amf-fix-portable.zip`）；
    - **macOS**：仅构建 Apple Silicon `arm64` 的 `.pkg` 安装包（`CrossDesk-macos-arm64-amf-fix.pkg`），不构建 x64，不打包 `.app.zip`；
-   - **自动追更**：每 6 小时检测上游 `kunkundi/crossdesk` 正式桌面端 Release（`cron: "15 */6 * * *"`），取上游 Release 对应的 CrossDesk commit 与 `kunkundi/minirtc` 默认分支最新 commit，并行构建双平台并汇总发布到本仓库同一个 GitHub Release（带统一 `SHA256SUMS.txt`）；同时支持 `workflow_dispatch` 手动触发（含 `force_build`）。
+   - **自动追更与基线固化**：每 6 小时检测上游 `kunkundi/crossdesk` 正式桌面端 Release（`cron: "15 */6 * * *"`），自动解析上游 Release 对应的 CrossDesk commit 与该 Release 仓库内 `deps/submodules/minirtc` **实际锁定的子模块 commit**，并行构建双平台；双端构建全部成功后，在 `watch-upstream-release.yml` 的 `publish-release` 中自动运行 `scripts/update_baseline.py` 回写 `upstream-baseline.json` / `HANDOFF.md` / `README.md` 并提交到默认分支，在该已验证提交上打 `<upstream_tag>-amf-fix` Annotated Git Tag 并发布统一 GitHub Release（带 `SHA256SUMS.txt`）；
+   - **免输入与单版本适配**：所有构建流运行均无需手动输入版本号或 commit ID（单平台手动触发也会自动解析最新上游 Release，但不修改默认分支基线/Tag）；`scripts/patch_minirtc.py` 不再维护全历史版本兼容分支，仅精准适配当前最新上游版本，历史适配版本由本仓库 Git Tag 永久固化。
 
 ---
 
@@ -25,12 +26,12 @@
 | 组件 | 仓库 | 默认基线 / 版本 |
 | :--- | :--- | :--- |
 | **CrossDesk** | `kunkundi/crossdesk` | `e10806879d98e4dab6cf82ce910d45b57b2c1ab5`（对应 `v1.7.13-1`） |
-| **MiniRTC** | `kunkundi/minirtc` | `ba4208abda6dd286676116e4a03407be6508195f` |
+| **MiniRTC** | `kunkundi/minirtc` | `ba4208abda6dd286676116e4a03407be6508195f`（子模块锁定） |
 | **AMD AMF SDK** | `GPUOpen-LibrariesAndSDKs/AMF` | `ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a`（`v1.4.35`） |
 | **CUDA（Win）** | Xmake 官方包 | `12.6.3` |
 | **Xmake** | `xmake-io/github-action-setup-xmake` | `3.1.1` |
 
-> `scripts/patch_minirtc.py` 已实测兼容从旧版 `19446f0` → `42714ba` → `e539345a` → 最新 `ba4208ab` 共 4 个 MiniRTC 版本，并在未命中必选锚点时强制 `sys.exit(1)`（Fail-Fast），绝不静默跳过。
+> 上表中的 CrossDesk / MiniRTC commit 由 `watch-upstream-release.yml` 在双端构建通过后通过 `scripts/update_baseline.py` 自动回写提交并打 `<upstream_tag>-amf-fix` Tag；`scripts/patch_minirtc.py` 仅精准针对当前最新上游子模块版本（当前已适配至 `v1.7.13-3-20261220` / `CrossDesk 19af0b59` / `MiniRTC 0de9096e`），未命中任意锚点时强制 `sys.exit(1)`（Fail-Fast），绝不静默跳过。
 
 ---
 
@@ -38,11 +39,13 @@
 
 | 文件路径 | 职责说明 |
 | :--- | :--- |
-| `.github/workflows/build-windows-x64.yml` | Windows x64 构建流（`windows-2022`、AMF SDK v1.4.35、CUDA 12.6.3、NSIS `.exe` + Portable `.zip`、Artifacts + Release，同时支持 `workflow_dispatch` 与 `workflow_call`） |
-| `.github/workflows/build-macos-arm64.yml` | macOS `arm64` 构建流（`macos-26`、动态读取上游 `pkg_arm64.sh` 的 `MACOS_MIN_VERSION`、`.pkg` + `verify_app.sh` 校验、Artifacts + Release，同时支持 `workflow_dispatch` 与 `workflow_call`） |
-| `.github/workflows/watch-upstream-release.yml` | 每 6 小时自动检测上游新 Release；无状态去重（检查本仓库 `<upstream_tag>-amf-fix` Release 是否已存在）；并行调用上述两个构建流（`publish_release: false`），最后由 `publish-release` 统一打包发布 |
-| `scripts/check_upstream_release.py` | 过滤 `draft`、`prerelease`、`latest` 及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`，解析上游桌面端 Release commit 与 MiniRTC 最新 HEAD |
-| `scripts/patch_minirtc.py` | MiniRTC C++ 源码自动打补丁、锚点后置校验与 `git diff` 输出脚本（10 项补丁） |
+| `.github/workflows/build-windows-x64.yml` | Windows x64 构建流（`windows-2022`、免输入自动解析最新上游 Release、AMF SDK v1.4.35、CUDA 12.6.3、NSIS `.exe` + Portable `.zip`、Artifacts + Release，同时支持 `workflow_dispatch` 与 `workflow_call`） |
+| `.github/workflows/build-macos-arm64.yml` | macOS `arm64` 构建流（`macos-26`、免输入自动解析最新上游 Release、动态读取上游 `pkg_arm64.sh` 的 `MACOS_MIN_VERSION`、`.pkg` + `verify_app.sh` 校验、Artifacts + Release，同时支持 `workflow_dispatch` 与 `workflow_call`） |
+| `.github/workflows/watch-upstream-release.yml` | 每 6 小时自动检测上游新 Release；无状态去重（检查本仓库 `<upstream_tag>-amf-fix` Release 是否已存在）；并行调用上述两个构建流（`publish_release: false`），双端成功后在 `publish-release` 中自动回写基线 commit、推送默认分支、打 `<upstream_tag>-amf-fix` Tag 并统一发布 Release |
+| `upstream-baseline.json` | 最近一次双端构建验证通过的上游版本与 CrossDesk / MiniRTC 子模块 commit ID 记录（由 `watch-upstream-release.yml` 自动回写） |
+| `scripts/check_upstream_release.py` | 过滤 `draft`、`prerelease`、`latest` 及 `ios-v*` / `android-v*` / `cli-v*` / `mcp-v*`，解析上游桌面端 Release commit 与 `deps/submodules/minirtc` 锁定子模块 commit（支持 `--resolve-only` 供单平台构建自动调用） |
+| `scripts/update_baseline.py` | 双端构建成功后回写 `upstream-baseline.json`、`HANDOFF.md` 与 `README.md` 中的上游基线 commit ID |
+| `scripts/patch_minirtc.py` | MiniRTC C++ 源码自动打补丁、锚点后置校验与 `git diff` 输出脚本（10 项补丁，仅精准适配当前最新上游版本） |
 | `scripts/patch_crossdesk_macos.py` | CrossDesk macOS `ScreenCaptureKit` 空 `dirtyRects` 静态去重补丁脚本（仅 macOS 构建流执行） |
 | `README.md` | 面向使用者的项目说明、使用方法、产物说明与「画面质量」码率对照表 |
 | `HANDOFF.md` | 本文件（新会话交接记录） |
@@ -74,22 +77,22 @@
     - `0.45 <= ratio < 0.75`（中画质）：`34 / 40`
     - `ratio < 0.45`（低画质）：`36 / 45`
 
-### 补丁 4：`src/media/resolution_adapter/video_bitrate.cpp`（兼容旧版 `src/api/screen_bitrate.h`）
+### 补丁 4：`src/media/resolution_adapter/video_bitrate.cpp`
 - **目的**：下调高分辨率 60fps 基准码率并禁止「画面质量」缩放分辨率。
 - **修改**：
-  - 60fps 基准档位改为：`720p = 4.8 / 6M`、`1080p = 9.6 / 12M`、`2K = 19.2 / 24M`、`4K = 38.4 / 48M`；
-  - `MaxPixels`（旧版 `ScreenQualityMaxPixels`）直接 `(void)quality; return kMaxVideoPixels;`（旧版 `3840 * 2160`）。
+  - 将上游解析面积公式（`kReferencePixels = 1920 * 1080`）参数改为线性包络：`kRecommendedBps = 9'600'000`、`kMaximumBps = 12'000'000`、`kRecommendedDiscount = 0.0`、`kMaximumDiscount = 0.0`（对应 60fps：`720p ≈ 5.3M`、`1080p = 12M`、`2K ≈ 21.3M`、`2880×1800 = 30M`、`4K = 48M`，且 `ScreenPixelsAt60` 保持精确逆映射）；
+  - `MaxPixels` 直接 `(void)quality; return kMaxVideoPixels;`。
 
 ### 补丁 5：`src/media/resolution_adapter/resolution_adapter.cpp`
-- **目的**：适配 CrossDesk `v1.7.13-1` 移除「画面偏好」并强制 `Balanced` 的改动，彻底由「画面质量」控码率且全路径不降分辨。
+- **目的**：适配 CrossDesk `v1.7.13+` 移除「画面偏好」并强制 `Balanced` 的改动，彻底由「画面质量」控码率且全路径不降分辨。
 - **修改**：
-  - 注入 `ScreenQualityBitrateScale`：**`高 (High) = 1.00x`、`中 (Medium) = 0.55x`、`低 (Low) = 0.30x`**，移除 `Balanced` 隐式 `0.75x` / `0.8x` 折扣；
-  - `MaxMediaBitrate`、`ScreenMotionBudget`、`GetBitrateLimits` 统一按 `ScreenQualityBitrateScale` 缩放；
+  - 注入 `ScreenQualityBitrateScale`：**`高 (High) = 1.00x`、`中 (Medium) = 0.55x`、`低 (Low) = 0.30x`**；
+  - `MaxMediaBitrate` 与 `FrameRateForBudget`（`ScreenContent` `base_rate`）统一按 `ScreenQualityBitrateScale` 缩放；
   - `GetStartupResolution` 与 `GetResolution` 在 `ScreenContent` 下保留原生分辨率；
-  - `GetNextLowerResolution` 在 `ScreenContent` 下直接 `return {-1, -1};`，阻止编码耗时（`MaybeDegradeResolutionOnEncodeTime`）及带宽波动触发的逐级降分辨率。
+  - `GetNextLowerResolution` 在 `ScreenContent` 下直接 `return {-1, -1};`，阻止编码耗时与带宽波动触发的逐级降分辨率。
 
-### 补丁 6：`src/transport/desktop_startup.h`（旧版无此文件时自动跳过）
-- **目的**：封堵 `v1.7.13` 新增的冷启动 300 kbps / 中继 / 高 RTT 强压 `270p/360p/540p` 路径。
+### 补丁 6：`src/transport/desktop_startup.h`
+- **目的**：封堵冷启动 300 kbps / 中继 / 高 RTT 强压 `270p/360p/540p` 路径。
 - **修改**：
   - `DesktopStartup::InitialLimit` 固定返回 `{}`（带 `(void)` 消除未使用参数警告）；
   - `DesktopStartup::StepDown` 禁止写入 `limit.pixels`，仅递增 `retries` 并清除 `retry`。
@@ -102,9 +105,9 @@
 - **目的**：防止 Windows AMF / WMF 在桌面静止数秒后因输入 PTS 跳变排空硬件 VBV 漏桶。
 - **修改**：将 `EncoderSampleClock::Next()` 相邻帧 PTS 增量封顶为 `167 ms`（`167'000` µs），不影响输出 `EncodedFrame` 的真实采集时间戳。
 
-### 补丁 9：`src/media/video/encode/nvcodec/nvidia_video_encoder.cpp`（旧版无 `ConfigureDesktopBuffer` 时自动跳过）
-- **目的**：补齐 Windows NVIDIA NVENC **AV1** 桌面模式防静止突发保护（上游 `ba4208ab` 的 H.264/H.265 已有 167 ms VBV + 30 fps 下限，但漏掉了 AV1）。
-- **修改**：在 `InitBackend` / `ReconfigureRate` 对所有 `ScreenContent` 编码器应用 `ConfigureDesktopBuffer`（167 ms VBV），并将 `SupportsInputFrameRateUpdates` / `PrefersAdmissionFrameRate` / `SetInputFrameRate`（≥30 fps）扩展到 AV1，同时保持 `0..51` `maxQP` 仅限 H.264/H.265。
+### 补丁 9：`src/media/video/encode/nvcodec/nvidia_video_encoder.cpp`
+- **目的**：补齐 Windows NVIDIA NVENC **AV1** 桌面模式防静止突发保护（上游的 `ConfigureDesktopBuffer(rcParams, balanced_hevc, fps)` 与 `SetInputFrameRate` 仅作用于 H.264/H.265）。
+- **修改**：在 `InitBackend` / `ReconfigureRate` 对所有 `ScreenContent` 编码器应用 `ConfigureDesktopBuffer(..., false, fps)`，并将 `SupportsInputFrameRateUpdates` / `PrefersAdmissionFrameRate` / `SetInputFrameRate` 扩展到 AV1，同时保持 `0..51` `maxQP` 仅限 H.264/H.265。
 
 ### 补丁 10：`src/media/video/encode/video_toolbox/video_toolbox_encoder.mm`
 - **目的**：彻底压制 Apple Silicon macOS VideoToolbox HEVC 滚屏码率冲高，同时消除起动瞬间 1–2 秒 QP 过冲模糊（刻意**不启用**会注入静止填充字节的严格 `ConstantBitRate`）。
@@ -112,13 +115,13 @@
   - 自动补充 `#include <cmath>`（供 `std::log2` / `std::lround` 使用）；
   - 在 `ResetEncodeResolution` 中对 `hevc_ + low_latency` 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP`（并解除 `narrow` 极低码率门控，避免 `MinAllowedFrameQP` / `DataRateLimits` 被 Apple 低延迟固件忽略）；
   - 升级 `NextFrameQp` 为**解耦 `(encoded_qp, bytes)` R-Q 均衡估算 + 有界比例漏桶闭环**：
-    - `FrameCallbackContext` 记录该帧实际使用的 `encoded_qp` 与真实 `captured_timestamp`，`HandleEncodedSampleBuffer` 通过单原子 `last_delta_feedback_` 无锁回传 `(completed_qp, completed_bytes)`（IDR 帧不污染 P 帧 R-Q 估算且对漏桶仅半权重计入）；
+    - `FrameCallbackContext` 记录该帧实际使用的 `encoded_qp`（精确兼容上游 `raw_frame.IsDetailRepeat()` 的 `target - 2` 细节补帧）与真实 `captured_timestamp`，`HandleEncodedSampleBuffer` 通过单原子 `last_delta_feedback_` 无锁回传 `(completed_qp, completed_bytes)`（IDR 帧不污染 P 帧 R-Q 估算且对漏桶仅半权重计入）；
     - 按 `implied_qp = completed_qp + slope * log2(completed_bytes / budget)`（上行 `slope=5.0`、下行 `slope=6.0`）直接估算当前场景真实均衡 `base_qp_`，彻底消除异步在途帧重复累加与漏桶双积分风车效应（不再把起动首帧砸到 QP 47–51）；
     - 漏桶仅作为**无积分、有界比例惩罚**叠加到输出 QP（`bucket_ratio > 2.0` 时 `min(3.5, 1.5 * log2(bucket_ratio / 2.0))`，绝不累加进 `base_qp_`），且 `implied_qp` 天然抵消该惩罚，桶泄空后画质瞬时恢复，同时过冲/停止运动时按比例快速回落（不再受 `-1 QP / 3 帧` 与 `0.75` 死区拖慢 1–2 秒）；
     - 追踪平滑实际采集帧率 `active_fps_`（范围 `[min(30, max_fps_), max_fps_]`，快升慢降），在 macOS SCK 实际输出 30–40 fps 时充分利用全部目标码率（比锁死 60 fps 预算多 ~5 QP 清晰度），静态 QP 下限保持 `floor = 28..32`；
-  - 引入单调编码时间轴 `encoder_pts_us_`，将相邻帧间隔封顶为 `167 ms` 并显式传入 `frame_duration` 给 `VTCompressionSessionEncodeFrame`；
+  - 引入单调编码时间轴 `encoder_pts_us_`，将相邻帧间隔封顶为 `167 ms` 并在非 `IsDetailRepeat()` 帧传入 `frame_duration` 给 `VTCompressionSessionEncodeFrame`（保留 `IsDetailRepeat()` 的 `1/15s` 时长提示）；
   - `SetInputFrameRate` 增加 `std::min(30, max_fps_)` 下限（对齐 NVENC）；
-  - 移除 `limit_desktop_refresh_` 对 `MaintainResolution` 的过时门控，使其在 `v1.7.13-1` 的 `Balanced` 模式下恢复生效。
+  - 移除 `limit_desktop_refresh_` 对 `MaintainResolution` 的过时门控，使其在 `v1.7.13+` 的 `Balanced` 模式下恢复生效。
 
 ### 补丁 11（独立脚本 `scripts/patch_crossdesk_macos.py`）：`crossdesk/apps/desktop/src/platform/macos/screen_capturer/screen_capturer_sck_impl.mm`
 - **目的**：过滤 macOS `ScreenCaptureKit` 真正无画面变化时的空/`CGRectZero` 重复帧（与 Windows DXGI 1 fps 静态行为对齐）。
@@ -126,11 +129,11 @@
 
 ### 当前客户端「画面质量」实效对照表（60fps，30fps 自动减半，全程原生分辨率）
 
-| 画面质量 | 倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **高 (High)** | `1.00x` | `6.0 Mbps` | `12.0 Mbps` | `24.0 Mbps` | `48.0 Mbps` | `32 / 35` |
-| **中 (Medium)** | `0.55x` | `3.3 Mbps` | `6.6 Mbps` | `13.2 Mbps` | `26.4 Mbps` | `34 / 40` |
-| **低 (Low)** | `0.30x` | `1.8 Mbps` | `3.6 Mbps` | `7.2 Mbps` | `14.4 Mbps` | `36 / 45` |
+| 画面质量 | 倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 2880×1800 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **高 (High)** | `1.00x` | `5.3 Mbps` | `12.0 Mbps` | `21.3 Mbps` | `30.0 Mbps` | `48.0 Mbps` | `32 / 35` |
+| **中 (Medium)** | `0.55x` | `2.9 Mbps` | `6.6 Mbps` | `11.7 Mbps` | `16.5 Mbps` | `26.4 Mbps` | `34 / 40` |
+| **低 (Low)** | `0.30x` | `1.6 Mbps` | `3.6 Mbps` | `6.4 Mbps` | `9.0 Mbps` | `14.4 Mbps` | `36 / 45` |
 
 ---
 
@@ -152,5 +155,5 @@
    - **macOS 端禁止强开 `kVTCompressionPropertyKey_ConstantBitRate`**（静态桌面会注入大量填充字节浪费带宽），且 Apple Silicon `EnableLowLatencyRateControl` 会忽略 `DataRateLimits` 与 `MinAllowedFrameQP`；必须使用 `kVTEncodeFrameOptionKey_BaseFrameQP` **解耦 `(encoded_qp, bytes)` R-Q 均衡闭环 + 有界比例漏桶惩罚**（`floor 28..32`，且别漏了 `#include <cmath>`）：切忌在 `bucket_ratio > 2.5` 时每帧对 `frame_qp_` 累加 `+jump` 或硬拉 `42/47`（会产生双积分风车效应和在途帧重复计数，把滚屏起动瞬间砸到 QP 51 并因 `-1 QP / 3 帧` 拖成 1–2 秒极度模糊）；同时解析 `SCStreamFrameInfoDirtyRects` 的 `CGRectIsEmpty` 过滤 `CGRectZero` 静止帧（注意如果实测 `dirty=293 sample=34x46`，说明是 macOS 本机有 17×23 pt Retina 小图标按 30 Hz 刷新而非采集器误报）；
    - **NVENC AV1** 的 QP 范围是 `0..255` 而非 `0..51`，扩展桌面 VBV / 帧率下限时切勿把 H.264/H.265 的 `maxQP=45/46` 套到 AV1。
 7. **上游演进导致 `patch_minirtc.py` 报错时的标准排查流程**：
-   - 拉取报错日志中显示的 `CROSSDESK_REF` 与 `MINIRTC_REF` 到临时目录，对照 `scripts/patch_minirtc.py` 对应函数的正则锚点检查上游源码改动；
-   - 修改补丁后务必在最新 commit + 历史基线 commit 上验证通过，并确认重复运行会触发 Fail-Fast（退出码 `1`）。
+   - 拉取报错日志中显示的 `CROSSDESK_REF` 及其子模块 `MINIRTC_REF` 到临时目录，对照 `scripts/patch_minirtc.py` 对应函数的正则锚点检查上游源码改动；
+   - 本仓库不再在脚本内背负多版本历史兼容，直接适配最新上游子模块并确认二次运行触发 Fail-Fast（退出码 `1`）；历史版本由仓库对应 `<upstream_tag>-amf-fix` Tag 固化留存。

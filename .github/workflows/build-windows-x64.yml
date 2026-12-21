@@ -3,45 +3,30 @@ name: Build CrossDesk Windows x64 (AMD AMF H.265 Fix)
 on:
   workflow_dispatch:
     inputs:
-      crossdesk_ref:
-        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
-        required: false
-        type: string
-        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
-      minirtc_ref:
-        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
-        required: false
-        type: string
-        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
         required: false
         type: boolean
         default: true
-      release_tag:
-        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
-        required: false
-        type: string
-        default: ""
   workflow_call:
     inputs:
       crossdesk_ref:
-        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        description: "Upstream kunkundi/crossdesk commit SHA (auto-resolved from latest release if blank)"
         required: false
         type: string
-        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
+        default: ""
       minirtc_ref:
-        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        description: "Upstream kunkundi/minirtc submodule commit SHA (auto-resolved if blank)"
         required: false
         type: string
-        default: "ba4208abda6dd286676116e4a03407be6508195f"
+        default: ""
       publish_release:
         description: "Publish installer (.exe) and portable (.zip) to GitHub Releases"
         required: false
         type: boolean
         default: true
       release_tag:
-        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        description: "Custom GitHub Release tag (leave blank for <UPSTREAM_TAG>-amf-fix)"
         required: false
         type: string
         default: ""
@@ -63,9 +48,6 @@ jobs:
       XMAKE_MIN_VERSION: "3.1.1"
       XMAKE_GLOBALDIR: D:\xmake_global
       AMD_AMF_SDK_DIR: ${{ github.workspace }}\amf-sdk
-      CROSSDESK_REF: ${{ inputs.crossdesk_ref || 'e10806879d98e4dab6cf82ce910d45b57b2c1ab5' }}
-      MINIRTC_REF: ${{ inputs.minirtc_ref || 'ba4208abda6dd286676116e4a03407be6508195f' }}
-      UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
       INSTALLER_EXE: CrossDesk-windows-x64-amf-fix-setup.exe
       PORTABLE_ZIP: CrossDesk-windows-x64-amf-fix-portable.zip
       RELEASE_DIR: release-assets
@@ -73,6 +55,55 @@ jobs:
     steps:
       - name: Checkout patch repository
         uses: actions/checkout@v4
+
+      - name: Resolve latest upstream CrossDesk release and MiniRTC submodule
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_CROSSDESK_REF: ${{ inputs.crossdesk_ref || '' }}
+          INPUT_MINIRTC_REF: ${{ inputs.minirtc_ref || '' }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $crossdeskRef = "$env:INPUT_CROSSDESK_REF".Trim()
+          $minirtcRef = "$env:INPUT_MINIRTC_REF".Trim()
+          $upstreamTag = "$env:INPUT_UPSTREAM_TAG".Trim()
+          $releaseTag = "$env:INPUT_RELEASE_TAG".Trim()
+
+          if ([string]::IsNullOrWhiteSpace($crossdeskRef) -or [string]::IsNullOrWhiteSpace($minirtcRef)) {
+            $tmpOut = Join-Path $env:RUNNER_TEMP "resolved-upstream.env"
+            if (Test-Path -LiteralPath $tmpOut) { Remove-Item -LiteralPath $tmpOut -Force }
+            $prevOut = $env:GITHUB_OUTPUT
+            $env:GITHUB_OUTPUT = $tmpOut
+            try {
+              python scripts/check_upstream_release.py --resolve-only
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              $env:GITHUB_OUTPUT = $prevOut
+            }
+            $resolved = @{}
+            Get-Content -LiteralPath $tmpOut | ForEach-Object {
+              if ($_ -match '^([^=]+)=(.*)$') { $resolved[$Matches[1]] = $Matches[2] }
+            }
+            if ([string]::IsNullOrWhiteSpace($crossdeskRef)) { $crossdeskRef = $resolved["crossdesk_ref"] }
+            if ([string]::IsNullOrWhiteSpace($minirtcRef)) { $minirtcRef = $resolved["minirtc_ref"] }
+            if ([string]::IsNullOrWhiteSpace($upstreamTag)) { $upstreamTag = $resolved["upstream_tag"] }
+            if ([string]::IsNullOrWhiteSpace($releaseTag)) { $releaseTag = $resolved["release_tag"] }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($crossdeskRef) -or [string]::IsNullOrWhiteSpace($minirtcRef)) {
+            throw "Failed to resolve CROSSDESK_REF or MINIRTC_REF."
+          }
+
+          echo "CROSSDESK_REF=$crossdeskRef" >> $env:GITHUB_ENV
+          echo "MINIRTC_REF=$minirtcRef" >> $env:GITHUB_ENV
+          echo "UPSTREAM_TAG=$upstreamTag" >> $env:GITHUB_ENV
+          echo "RESOLVED_RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
+          Write-Host "Resolved UPSTREAM_TAG  = $upstreamTag"
+          Write-Host "Resolved CROSSDESK_REF = $crossdeskRef"
+          Write-Host "Resolved MINIRTC_REF   = $minirtcRef"
 
       - name: Cache Xmake dependencies
         uses: actions/cache@v4
@@ -162,8 +193,6 @@ jobs:
 
       - name: Resolve CrossDesk version and Release tag
         shell: pwsh
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
           $upstreamTag = "$env:UPSTREAM_TAG".Trim()
@@ -182,10 +211,10 @@ jobs:
             $buildDate = (Get-Date).ToUniversalTime().AddHours(8).ToString("yyyyMMdd")
             $versionNum = "v$baseVersion-$buildDate"
           }
-          $releaseTag = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+          $releaseTag = if ([string]::IsNullOrWhiteSpace($env:RESOLVED_RELEASE_TAG)) {
             "$versionNum-amf-fix"
           } else {
-            $env:INPUT_RELEASE_TAG.Trim()
+            $env:RESOLVED_RELEASE_TAG.Trim()
           }
           echo "VERSION_NUM=$versionNum" >> $env:GITHUB_ENV
           echo "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
@@ -367,15 +396,15 @@ jobs:
           }
           $notes += @(
             "- **CrossDesk**：[``$crossdeskShort``](https://github.com/kunkundi/crossdesk/commit/$($env:CROSSDESK_HEAD)) (``$($env:VERSION_NUM)``)",
-            "- **MiniRTC**：[``$minirtcShort``](https://github.com/kunkundi/minirtc/commit/$($env:MINIRTC_HEAD))",
+            "- **MiniRTC（子模块锁定）**：[``$minirtcShort``](https://github.com/kunkundi/minirtc/commit/$($env:MINIRTC_HEAD))",
             "- **AMD AMF SDK**：v1.4.35 (``ba07d1b3c7c7``)",
             "",
             "### 已应用的 MiniRTC 补丁",
             "1. **阻止桌面静止 1 秒后回退 WMF**（``windows_capture_encoder.cpp``）：屏幕内容（``ScreenContent``）或原生 AMD AMF 模式下静止无新采集纹理时保持零拷贝 AMF 编码器。",
             "2. **修复兜底 WMF ``AMDh265Encoder`` 画质与低码率锁死**（``wmf_video_encoder.cpp``）：将 ``ScreenContent`` 模式 ``QualityVsSpeed`` 从 ``0`` 提高至 ``60``（保留 Intel Quick Sync 策略）；当编码器不支持动态修改码率/缓冲时为 ``initial_bps`` 设置 ``6 Mbps`` 保底下限。",
             "3. **优化原生 AMD AMF HEVC 静态画质、码率硬上限与防静止首秒突发**（``amf_video_encoder.cpp`` / ``encoder_input_timing.h``）：使用 ``LATENCY_CONSTRAINED_VBR`` + ``1.05x`` 峰值限制 + ``~200ms VBV`` + 动态 ``MAX_AU_SIZE`` + ``ENFORCE_HRD=true``，关闭 ``VBAQ``，按码率像素密度动态调整 ``MAX_QP_I/P``（高 ``32/35``、中 ``34/40``、低 ``36/45``）；补齐 ``PrefersAdmissionFrameRate()`` + ``≥30 fps`` 下限并将 ``EncoderSampleClock`` 静止 PTS 跳变封顶为 ``167 ms``。",
-            "4. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（``nvidia_video_encoder.cpp``）：将上游仅作用于 H.264/H.265 的 ``167 ms VBV``、``PrefersAdmissionFrameRate()`` 与 ``≥30 fps`` 下限扩展到 AV1 桌面模式（不污染 AV1 的 0..255 QP 空间）。",
-            "5. **全路径锁定原生分辨率并按画面质量控码率**（``video_bitrate.cpp`` / ``resolution_adapter.cpp`` / ``desktop_startup.h`` / ``ice_transport_controller.cpp``）：60fps 基准上限 ``720p=6M / 1080p=12M / 2K=24M / 4K=48M``；封堵冷启动像素封顶（``DesktopStartup``）、IDR 字节预算降分辨（``UsesKeyframeSizeBudget``）与编码耗时/带宽逐级降分辨（``GetNextLowerResolution``）；移除 ``Balanced`` 隐式 ``0.75x`` 折扣，由「画面质量」直接按 ``高 1.00x / 中 0.55x / 低 0.30x`` 控制码率。",
+            "4. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（``nvidia_video_encoder.cpp``）：将上游仅作用于 H.264/H.265 的桌面 VBV、``PrefersAdmissionFrameRate()`` 与输入帧率更新扩展到 AV1 桌面模式（不污染 AV1 的 0..255 QP 空间）。",
+            "5. **全路径锁定原生分辨率并按画面质量控码率**（``video_bitrate.cpp`` / ``resolution_adapter.cpp`` / ``desktop_startup.h`` / ``ice_transport_controller.cpp``）：60fps 线性基准上限 ``1080p=12M / 2K≈21.3M / 2880×1800=30M / 4K=48M``；封堵冷启动像素封顶（``DesktopStartup``）、IDR 字节预算降分辨（``UsesKeyframeSizeBudget``）与编码耗时/带宽逐级降分辨（``GetNextLowerResolution``）；由「画面质量」直接按 ``高 1.00x / 中 0.55x / 低 0.30x`` 控制码率。",
             "",
             "### SHA-256 校验值",
             '```text',

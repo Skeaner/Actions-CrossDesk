@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Apply AMD AMF / WMF H.265 quality and native-resolution bitrate patches to MiniRTC.
+"""Apply AMD AMF / WMF / NVENC / VideoToolbox and native-resolution bitrate patches to MiniRTC.
+
+Targets the pinned MiniRTC submodule commit of the latest upstream CrossDesk release
+(no multi-version legacy fallback branches; historical versions are preserved via Git tags).
 
 Usage:
     python scripts/patch_minirtc.py [minirtc_dir]
@@ -66,29 +69,10 @@ def assert_contains(text: str, needles: list[str], *, path: Path, description: s
         )
 
 
-def detect_screen_content_enum(text: str, path: Path) -> str:
-    """Detect whether MiniRTC uses C-style or C++ scoped ScreenContent enum naming."""
-    if "MiniRtcVideoContentTypeScreenContent" in text:
-        return "MiniRtcVideoContentTypeScreenContent"
-    if "MiniRtcVideoContentType::ScreenContent" in text:
-        return "MiniRtcVideoContentType::ScreenContent"
-    raise PatchError(
-        f"[{path}] Could not detect ScreenContent enum identifier "
-        "(expected MiniRtcVideoContentTypeScreenContent or MiniRtcVideoContentType::ScreenContent)."
-    )
-
-
-def degradation_pref_prefix(screen_content_enum: str) -> str:
-    if screen_content_enum == "MiniRtcVideoContentTypeScreenContent":
-        return "MiniRtcVideoDegradationPreference"
-    return "MiniRtcVideoDegradationPreference::"
-
-
 def patch_windows_capture_encoder(src_dir: Path) -> Path:
     """Patch 1: Prevent 1s static-desktop fallback from AMD AMF to WMF."""
     path = src_dir / "media/video/encode/wmf/windows_capture_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
-    screen_content_enum = detect_screen_content_enum(text, path)
 
     pattern = (
         r"(?P<indent>[ \t]*)if \(using_capture_adapter_ &&\n"
@@ -104,15 +88,14 @@ def patch_windows_capture_encoder(src_dir: Path) -> Path:
     match = re.search(pattern, text)
     if not match:
         raise PatchError(
-            f"[{path}] Could not locate 1-second D3D11 NV12 fallback block "
-            f'("No D3D11 NV12 capture texture for one second; restoring the default {{}} encoder").'
+            f"[{path}] Could not locate 1-second D3D11 NV12 fallback block."
         )
     indent = match.group("indent")
     replacement = (
         f"{indent}// Keep zero-copy AMD AMF / ScreenContent capture-adapter encoders active\n"
         f"{indent}// during static desktop periods instead of falling back to WMF after 1s.\n"
         f"{indent}if (using_capture_adapter_ && !using_amf_ &&\n"
-        f"{indent}    config_.video_content_type != {screen_content_enum} &&\n"
+        f"{indent}    config_.video_content_type != MiniRtcVideoContentTypeScreenContent &&\n"
         f"{indent}    Clock::now() - last_texture_ >= std::chrono::seconds(1)) {{\n"
         f'{indent}  LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {{}} encoder",\n'
         f"{indent}           VideoCodecMime(codec_));\n"
@@ -132,13 +115,13 @@ def patch_windows_capture_encoder(src_dir: Path) -> Path:
         updated,
         [
             "using_capture_adapter_ && !using_amf_",
-            f"config_.video_content_type != {screen_content_enum}",
+            "config_.video_content_type != MiniRtcVideoContentTypeScreenContent",
         ],
         path=path,
         description="windows_capture_encoder fallback guard",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    print(f"[OK] Patched {path}")
     return path
 
 
@@ -149,8 +132,6 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
 
     # 2a: Raise CODECAPI_AVEncCommonQualityVsSpeed to 60 in ScreenContent mode
     #     and guard applied_tuning before dereferencing.
-    #     Match the Quick Sync block generically so upstream tuning changes
-    #     (e.g. 100/75 -> 70/50) or enum naming changes do not break patching.
     qvs_pattern = (
         r"(?P<indent>[ \t]*)ULONG quality_vs_speed = 0;\n"
         r"(?P<qsv_block>[ \t]*if \(applied_tuning && quick_sync_desktop_\) \{\n"
@@ -197,7 +178,7 @@ def patch_wmf_video_encoder(src_dir: Path) -> Path:
         )
 
     # 2b: Enforce >= 6 Mbps initial target bitrate floor when dynamic bitrate/buffer
-    #     updates are unavailable (writes_enabled=false / dynamic_capability unavailable).
+    #     updates are unavailable.
     bitrate_anchor_pattern = (
         r'(?P<indent>[ \t]*)ConfigureBufferControl\("before_types", false\);\n\n'
         r"[ \t]*ComPtr<IMFMediaType> output, input;"
@@ -265,13 +246,6 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
     """Patch 3: Enforce AMF HEVC bitrate cap via 200ms VBV + dynamic MAX_AU_SIZE + adaptive QP + admission FPS."""
     path = src_dir / "media/video/encode/amf/amf_video_encoder.cpp"
     text, eol = read_text_preserve_eol(path)
-    screen_content_enum = detect_screen_content_enum(text, path)
-
-    media_codec_h = src_dir / "media/media_codec.h"
-    has_prefers_admission_fps = (
-        media_codec_h.is_file()
-        and "PrefersAdmissionFrameRate" in media_codec_h.read_text(encoding="utf-8", errors="replace")
-    )
 
     # 3a: Keep AMF HEVC peak bitrate (1.05x cap), dynamic MAX_AU_SIZE (200ms),
     #     and density-based MAX_QP_I/P synchronized on live SetTargetBitrate updates.
@@ -300,7 +274,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{sb_indent}  if (!component_) return -1;\n"
         f"{sb_indent}  const bool hevc_screen_content =\n"
         f"{sb_indent}      codec_ == VideoCodecType::H265 &&\n"
-        f"{sb_indent}      config_.video_content_type == {screen_content_enum};\n"
+        f"{sb_indent}      config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
         f"{sb_indent}  const int64_t raw_peak = static_cast<int64_t>(bitrate) * 105 / 100;\n"
         f"{sb_indent}  const int peak_bitrate = static_cast<int>(\n"
         f"{sb_indent}      config_.max_bitrate > 0\n"
@@ -333,8 +307,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 3a2: Prevent static 1 fps idle measurement from dropping AMF's rate-control FPS
-    #      (which gave each frame 1 full second of bits when scrolling resumed).
+    # 3a2: Prevent static 1 fps idle measurement from dropping AMF's rate-control FPS.
     input_fps_pattern = (
         r"(?P<indent>[ \t]*)int SetInputFrameRate\(int fps\) override \{\n"
         r"[ \t]*if \(fps <= 0 \|\| fps > 240\) return -1;\n"
@@ -349,22 +322,17 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
             f"[{path}] Could not locate AmfVideoEncoder::SetInputFrameRate / SupportsInputFrameRateUpdates."
         )
     ifps_indent = ifps_match.group("indent")
-    prefers_line = (
-        f"\n{ifps_indent}bool PrefersAdmissionFrameRate() const override {{ return true; }}"
-        if has_prefers_admission_fps
-        else ""
-    )
     input_fps_replacement = (
         f"{ifps_indent}int SetInputFrameRate(int fps) override {{\n"
         f"{ifps_indent}  if (fps <= 0 || fps > 240) return -1;\n"
         f"{ifps_indent}  std::lock_guard lock(mutex_);\n"
-        f"{ifps_indent}  if (config_.video_content_type == {screen_content_enum}) {{\n"
+        f"{ifps_indent}  if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {{\n"
         f"{ifps_indent}    fps = std::max(std::min(30, config_.max_frame_rate), fps);\n"
         f"{ifps_indent}  }}\n"
         f"{ifps_indent}  return ChangeFrameRate(fps);\n"
         f"{ifps_indent}}}\n\n"
-        f"{ifps_indent}bool SupportsInputFrameRateUpdates() const override {{ return true; }}"
-        f"{prefers_line}"
+        f"{ifps_indent}bool SupportsInputFrameRateUpdates() const override {{ return true; }}\n"
+        f"{ifps_indent}bool PrefersAdmissionFrameRate() const override {{ return true; }}"
     )
     updated = replace_exact_once(
         updated,
@@ -421,7 +389,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         r"[ \t]*!SetProperty\(component, properties_\.frame_size, AMFConstructSize\(width, height\)\) \|\|\n"
         r"[ \t]*!SetProperty\(component, properties_\.gop, amf_int64\(gop\)\)\)\n"
         r"[ \t]*return false;\n"
-        r"[ \t]*if \(config_\.video_content_type == " + re.escape(screen_content_enum) + r"\)\n"
+        r"[ \t]*if \(config_\.video_content_type == MiniRtcVideoContentTypeScreenContent\)\n"
         r"[ \t]*SetProperty\(component, properties_\.filler_data, false\);"
     )
     cfg_match = re.search(configure_pattern, updated)
@@ -433,7 +401,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
     configure_replacement = (
         f"{indent}const bool hevc_screen_content =\n"
         f"{indent}    codec_ == VideoCodecType::H265 &&\n"
-        f"{indent}    config_.video_content_type == {screen_content_enum};\n"
+        f"{indent}    config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
         f"{indent}bool using_vbr_lat = false;\n"
         f"{indent}bool rate_control_ok = false;\n"
         f"{indent}if (hevc_screen_content) {{\n"
@@ -452,7 +420,7 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         f"{indent}    !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||\n"
         f"{indent}    !SetProperty(component, properties_.gop, amf_int64(gop)))\n"
         f"{indent}  return false;\n"
-        f"{indent}if (config_.video_content_type == {screen_content_enum})\n"
+        f"{indent}if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent)\n"
         f"{indent}  SetProperty(component, properties_.filler_data, false);\n"
         f"{indent}if (hevc_screen_content) {{\n"
         f"{indent}  // Tight ~200ms VBV + dynamic MAX_AU_SIZE + HRD curbs idle-to-scroll bursts while keeping static text sharp.\n"
@@ -479,109 +447,75 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    expected_amf = [
-        f"config_.video_content_type == {screen_content_enum}",
-        "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
-        "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
-        "AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE",
-        "AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE",
-        "AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false",
-        "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat",
-        "ApplyHevcScreenQp(component, bitrate, width, height);",
-    ]
-    if has_prefers_admission_fps:
-        expected_amf.append("bool PrefersAdmissionFrameRate() const override { return true; }")
     assert_contains(
         updated,
-        expected_amf,
+        [
+            "config_.video_content_type == MiniRtcVideoContentTypeScreenContent",
+            "AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR",
+            "AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE",
+            "AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE",
+            "AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE",
+            "AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false",
+            "AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, using_vbr_lat",
+            "ApplyHevcScreenQp(component, bitrate, width, height);",
+            "bool PrefersAdmissionFrameRate() const override { return true; }",
+        ],
         path=path,
         description="amf_video_encoder HEVC ScreenContent tuning",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum}, prefers_admission_fps={has_prefers_admission_fps})")
+    print(f"[OK] Patched {path}")
     return path
 
 
 def patch_video_bitrate_tiers(src_dir: Path) -> Path:
-    """Patch 4: Set 720p/1080p/2K/4K bitrate caps to 6/12/24/48 Mbps and preserve native resolution across quality levels."""
-    new_path = src_dir / "media/resolution_adapter/video_bitrate.cpp"
-    legacy_path = src_dir / "api/screen_bitrate.h"
-    if new_path.is_file():
-        path = new_path
-        is_legacy = False
-    elif legacy_path.is_file():
-        path = legacy_path
-        is_legacy = True
-    else:
-        raise PatchError(
-            f"Could not locate bitrate tier source file (checked {new_path} and {legacy_path})."
-        )
-
+    """Patch 4: Set 1080p=12M / 4K=48M linear area bitrate model and preserve native resolution across quality levels."""
+    path = src_dir / "media/resolution_adapter/video_bitrate.cpp"
     text, eol = read_text_preserve_eol(path)
 
-    # 4a: Update 720p / 1080p / 2K / 4K @ 60fps tiers to 4.8/6, 9.6/12, 19.2/24, 38.4/48 Mbps.
-    tiers_pattern = (
-        r"(?P<indent>[ \t]*)\{1280, 720, 8000, 10000\},[ \t]*\{1920, 1080, 17000, 20000\},\n"
-        r"[ \t]*\{2560, 1440, 34000, 40000\},[ \t]*\{3840, 2160, 50000, 64000\},"
+    # 4a: Adjust analytic 60 fps bitrate envelope to 1080p=9.6/12M, 2K~17.1/21.3M,
+    #     2880x1800=24/30M, 4K=38.4/48M (linear area scaling, exact inverse in ScreenPixelsAt60).
+    model_pattern = (
+        r"constexpr int kReferencePixels = 1920 \* 1080;\n"
+        r"constexpr double kRecommendedBps = 17'000'000;\n"
+        r"constexpr double kMaximumBps = 20'000'000;\n"
+        r"constexpr double kRecommendedDiscount = 0\.12;\n"
+        r"constexpr double kMaximumDiscount = 1\.0 / 12;"
     )
-    tiers_match = re.search(tiers_pattern, text)
-    if not tiers_match:
-        raise PatchError(
-            f"[{path}] Could not locate 720p/1080p/2K/4K screen bitrate tier entries."
-        )
-    indent = tiers_match.group("indent")
-    tiers_replacement = (
-        f"{indent}{{1280, 720, 4800, 6000}},    {{1920, 1080, 9600, 12000}},\n"
-        f"{indent}{{2560, 1440, 19200, 24000}}, {{3840, 2160, 38400, 48000}},"
+    model_replacement = (
+        "constexpr int kReferencePixels = 1920 * 1080;\n"
+        "// Linear 60 fps screen bitrate envelope: 1080p=9.6/12M, 2K=17.1/21.3M, 2880x1800=24/30M, 4K=38.4/48M.\n"
+        "constexpr double kRecommendedBps = 9'600'000;\n"
+        "constexpr double kMaximumBps = 12'000'000;\n"
+        "constexpr double kRecommendedDiscount = 0.0;\n"
+        "constexpr double kMaximumDiscount = 0.0;"
     )
     updated = replace_exact_once(
         text,
-        tiers_pattern,
-        tiers_replacement,
-        description="adjust 720p/1080p/2K/4K bitrate tiers to 6/12/24/48 Mbps ceilings",
+        model_pattern,
+        model_replacement,
+        description="adjust 60fps screen bitrate envelope to 1080p=12M / 4K=48M",
         path=path,
     )
 
     # 4b: Keep full native resolution across High / Medium / Low quality settings.
-    if not is_legacy:
-        max_pixels_pattern = (
-            r"int MaxPixels\(MiniRtcVideoQuality quality\) \{\n"
-            r"[ \t]*switch \(quality\) \{\n"
-            r"[ \t]*case MiniRtcVideoQualityHigh: return kMaxVideoPixels;\n"
-            r"[ \t]*case MiniRtcVideoQualityMedium: return 1920 \* 1080;\n"
-            r"[ \t]*default: return 1280 \* 720;\n"
-            r"[ \t]*\}\n"
-            r"\}"
-        )
-        max_pixels_replacement = (
-            "int MaxPixels(MiniRtcVideoQuality quality) {\n"
-            "  // Preserve native resolution across High/Medium/Low quality levels;\n"
-            "  // quality adjusts target/max bitrate scaling in ResolutionAdapter instead.\n"
-            "  (void)quality;\n"
-            "  return kMaxVideoPixels;\n"
-            "}"
-        )
-        expected_return = "return kMaxVideoPixels;"
-    else:
-        max_pixels_pattern = (
-            r"inline int ScreenQualityMaxPixels\(MiniRtcVideoQuality quality\) \{\n"
-            r"[ \t]*switch \(quality\) \{\n"
-            r"[ \t]*case MiniRtcVideoQualityHigh: return 3840 \* 2160;\n"
-            r"[ \t]*case MiniRtcVideoQualityMedium: return 1920 \* 1080;\n"
-            r"[ \t]*default: return 1280 \* 720;\n"
-            r"[ \t]*\}\n"
-            r"\}"
-        )
-        max_pixels_replacement = (
-            "inline int ScreenQualityMaxPixels(MiniRtcVideoQuality quality) {\n"
-            "  // Preserve native resolution across High/Medium/Low quality levels;\n"
-            "  // quality adjusts target/max bitrate scaling in ResolutionAdapter instead.\n"
-            "  (void)quality;\n"
-            "  return 3840 * 2160;\n"
-            "}"
-        )
-        expected_return = "return 3840 * 2160;"
-
+    max_pixels_pattern = (
+        r"int MaxPixels\(MiniRtcVideoQuality quality\) \{\n"
+        r"[ \t]*switch \(quality\) \{\n"
+        r"[ \t]*case MiniRtcVideoQualityHigh: return kMaxVideoPixels;\n"
+        r"[ \t]*case MiniRtcVideoQualityMedium: return 1920 \* 1080;\n"
+        r"[ \t]*default: return 1280 \* 720;\n"
+        r"[ \t]*\}\n"
+        r"\}"
+    )
+    max_pixels_replacement = (
+        "int MaxPixels(MiniRtcVideoQuality quality) {\n"
+        "  // Preserve native resolution across High/Medium/Low quality levels;\n"
+        "  // quality adjusts target/max bitrate scaling in ResolutionAdapter instead.\n"
+        "  (void)quality;\n"
+        "  return kMaxVideoPixels;\n"
+        "}"
+    )
     updated = replace_exact_once(
         updated,
         max_pixels_pattern,
@@ -593,14 +527,14 @@ def patch_video_bitrate_tiers(src_dir: Path) -> Path:
     assert_contains(
         updated,
         [
-            "{1280, 720, 4800, 6000}",
-            "{1920, 1080, 9600, 12000}",
-            "{2560, 1440, 19200, 24000}",
-            "{3840, 2160, 38400, 48000}",
-            expected_return,
+            "constexpr double kRecommendedBps = 9'600'000;",
+            "constexpr double kMaximumBps = 12'000'000;",
+            "constexpr double kRecommendedDiscount = 0.0;",
+            "constexpr double kMaximumDiscount = 0.0;",
+            "return kMaxVideoPixels;",
         ],
         path=path,
-        description="screen bitrate tiers and MaxPixels native resolution lock",
+        description="video_bitrate 12M/48M envelope and MaxPixels native resolution lock",
     )
     write_text_preserve_eol(path, updated, eol)
     print(f"[OK] Patched {path}")
@@ -611,13 +545,8 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
     """Patch 5: Keep native ScreenContent resolution across all paths and scale bitrate purely by Video Quality."""
     path = src_dir / "media/resolution_adapter/resolution_adapter.cpp"
     text, eol = read_text_preserve_eol(path)
-    screen_content_enum = detect_screen_content_enum(text, path)
-    pref_prefix = degradation_pref_prefix(screen_content_enum)
-    uses_video_bitrate_ns = "video_bitrate::ScreenRates" in text
 
     # 5a: Inject ScreenQualityBitrateScale helper in anonymous namespace.
-    #     CrossDesk v1.7.13-1 retired the Video Preference UI and forces Balanced,
-    #     so Video Quality (High 1.00x / Medium 0.55x / Low 0.30x) directly drives bitrate.
     helper_anchor_pattern = r"libyuv::FilterMode ScaleFilterForContent\(MiniRtcVideoContentType content_type\) \{"
     helper_replacement = (
         "double ScreenQualityBitrateScale(MiniRtcVideoQuality quality) {\n"
@@ -638,51 +567,26 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5b: Scale MaxMediaBitrate by video quality for ScreenContent (no hidden Balanced discount).
-    if uses_video_bitrate_ns:
-        max_media_pattern = (
-            r"int ResolutionAdapter::MaxMediaBitrate\(int width, int height\) const \{\n"
-            r"[ \t]*if \(video_content_type_ != " + re.escape(screen_content_enum) + r"\)\n"
-            r"[ \t]*return std::numeric_limits<int>::max\(\);[^\n]*\n"
-            r"[ \t]*const int pixels = video_bitrate::EffectivePixels\(video_quality_, width, height\);\n"
-            r"[ \t]*return video_bitrate::ScreenRates\(pixels, video_frame_rate_\)\.maximum_bps;\n"
-            r"\}"
-        )
-        max_media_replacement = (
-            "int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {\n"
-            f"  if (video_content_type_ != {screen_content_enum})\n"
-            "    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.\n"
-            "  const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);\n"
-            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
-            "  const int scaled = static_cast<int>(std::lround(\n"
-            "      video_bitrate::ScreenRates(pixels, video_frame_rate_).maximum_bps * rate_scale));\n"
-            "  return std::max(500'000, scaled);\n"
-            "}"
-        )
-    else:
-        max_media_pattern = (
-            r"int ResolutionAdapter::MaxMediaBitrate\(int width, int height\) const \{\n"
-            r"[ \t]*if \(video_content_type_ != " + re.escape(screen_content_enum) + r"\)\n"
-            r"[ \t]*return std::numeric_limits<int>::max\(\);[^\n]*\n"
-            r"[ \t]*int pixels = GetMaxPixelsForQuality\(\);\n"
-            r"[ \t]*if \(width > 0 && height > 0\)\n"
-            r"[ \t]*pixels = static_cast<int>\(std::min<int64_t>\(pixels, int64_t\(width\) \* height\)\);\n"
-            r"[ \t]*return ScreenBitratesForPixels\(pixels, video_frame_rate_\)\.maximum_bps;\n"
-            r"\}"
-        )
-        max_media_replacement = (
-            "int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {\n"
-            f"  if (video_content_type_ != {screen_content_enum})\n"
-            "    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.\n"
-            "  int pixels = GetMaxPixelsForQuality();\n"
-            "  if (width > 0 && height > 0)\n"
-            "    pixels = static_cast<int>(std::min<int64_t>(pixels, int64_t(width) * height));\n"
-            "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
-            "  const int scaled = static_cast<int>(std::lround(\n"
-            "      ScreenBitratesForPixels(pixels, video_frame_rate_).maximum_bps * rate_scale));\n"
-            "  return std::max(500'000, scaled);\n"
-            "}"
-        )
+    # 5b: Scale MaxMediaBitrate by video quality for ScreenContent.
+    max_media_pattern = (
+        r"int ResolutionAdapter::MaxMediaBitrate\(int width, int height\) const \{\n"
+        r"[ \t]*if \(video_content_type_ != MiniRtcVideoContentTypeScreenContent\)\n"
+        r"[ \t]*return std::numeric_limits<int>::max\(\);[^\n]*\n"
+        r"[ \t]*const int pixels = video_bitrate::EffectivePixels\(video_quality_, width, height\);\n"
+        r"[ \t]*return video_bitrate::ScreenRates\(pixels, video_frame_rate_\)\.maximum_bps;\n"
+        r"\}"
+    )
+    max_media_replacement = (
+        "int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {\n"
+        "  if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)\n"
+        "    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.\n"
+        "  const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);\n"
+        "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
+        "  const int scaled = static_cast<int>(std::lround(\n"
+        "      video_bitrate::ScreenRates(pixels, video_frame_rate_).maximum_bps * rate_scale));\n"
+        "  return std::max(500'000, scaled);\n"
+        "}"
+    )
     updated = replace_exact_once(
         updated,
         max_media_pattern,
@@ -691,68 +595,31 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5c: Scale ScreenMotionBudget proportionally so frame-rate adaptation stays aligned with quality caps.
-    screen_scale_call = "video_bitrate::ScreenScale(fps)" if uses_video_bitrate_ns else "ScreenBitrateScale(fps)"
-    motion_budget_pattern = (
-        r"int ResolutionAdapter::ScreenMotionBudget\(double recommended_kbps_60, int pixels,\n"
-        r"[ \t]*int fps\) const \{\n"
-        r"[ \t]*if \(IsHighDetailBalancedHevc\(\)\) \{\n"
-        r"[ \t]*const double motion = std::sqrt\(std::max\(60, fps\) / 60\.0\);\n"
-        r"[ \t]*return static_cast<int>\(pixels \* 0\.025 \* std::min\(fps, 30\) \* motion\);\n"
-        r"[ \t]*\}\n"
-        r"[ \t]*const double weight =\n"
-        r"[ \t]*video_degradation_preference_ == " + re.escape(pref_prefix) + r"Balanced\n"
-        r"[ \t]*\? 0\.8 : 1\.0;\n"
-        r"[ \t]*return static_cast<int>\(std::lround\(\n?"
-        r"[ \t]*recommended_kbps_60 \* " + re.escape(screen_scale_call) + r" \* weight\)\);\n"
-        r"\}"
+    # 5c: Scale ScreenContent base_rate in FrameRateForBudget so fps adaptation matches quality cap.
+    fps_base_pattern = (
+        r"(?P<indent>[ \t]*)const double base_rate = screen \? video_bitrate::ScreenRateAt60\(pixels\)\n"
+        r"[ \t]*: video_bitrate::RealtimeRate\(pixels\);"
     )
-    motion_budget_replacement = (
-        "int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels,\n"
-        "                                          int fps) const {\n"
-        "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
-        "  if (IsHighDetailBalancedHevc()) {\n"
-        "    const double motion = std::sqrt(std::max(60, fps) / 60.0);\n"
-        "    return static_cast<int>(\n"
-        "        std::lround(pixels * 0.025 * std::min(fps, 30) * motion * rate_scale));\n"
-        "  }\n"
-        "  return static_cast<int>(std::lround(\n"
-        f"      recommended_kbps_60 * {screen_scale_call} * rate_scale));\n"
-        "}"
-    )
-    updated = replace_exact_once(
-        updated,
-        motion_budget_pattern,
-        motion_budget_replacement,
-        description="scale ScreenMotionBudget by video quality",
-        path=path,
-    )
-
-    # 5d: Scale maximum bitrate in GetBitrateLimits for ScreenContent.
-    limits_max_pattern = (
-        r"(?P<indent>[ \t]*)required = ScreenMotionBudget\(tier\.recommended_kbps_60, pixels, fps\);\n"
-        r"[ \t]*maximum = static_cast<int>\(std::lround\(tier\.maximum_kbps_60 \* scale\)\);"
-    )
-    lm_match = re.search(limits_max_pattern, updated)
-    if not lm_match:
+    fb_match = re.search(fps_base_pattern, updated)
+    if not fb_match:
         raise PatchError(
-            f"[{path}] Could not locate ScreenContent maximum bitrate calculation in GetBitrateLimits."
+            f"[{path}] Could not locate ScreenContent base_rate in FrameRateForBudget."
         )
-    lm_indent = lm_match.group("indent")
-    limits_max_replacement = (
-        f"{lm_indent}required = ScreenMotionBudget(tier.recommended_kbps_60, pixels, fps);\n"
-        f"{lm_indent}maximum = static_cast<int>(std::lround(\n"
-        f"{lm_indent}    tier.maximum_kbps_60 * scale * ScreenQualityBitrateScale(video_quality_)));"
+    fb_indent = fb_match.group("indent")
+    fps_base_replacement = (
+        f"{fb_indent}const double base_rate =\n"
+        f"{fb_indent}    screen ? video_bitrate::ScreenRateAt60(pixels) * ScreenQualityBitrateScale(video_quality_)\n"
+        f"{fb_indent}           : video_bitrate::RealtimeRate(pixels);"
     )
     updated = replace_exact_once(
         updated,
-        limits_max_pattern,
-        limits_max_replacement,
-        description="scale GetBitrateLimits maximum bitrate by video quality",
+        fps_base_pattern,
+        fps_base_replacement,
+        description="scale FrameRateForBudget ScreenContent base_rate by video quality",
         path=path,
     )
 
-    # 5e: Do not force 720p cold-start downscale for ScreenContent in GetStartupResolution.
+    # 5d: Do not force 720p cold-start downscale for ScreenContent in GetStartupResolution.
     startup_pattern = (
         r"(?P<indent>[ \t]*)const int max_pixels = static_cast<int>\(std::min<int64_t>\(\n"
         r"[ \t]*source_pixels, std::min\(1280 \* 720, GetMaxPixelsForQuality\(\)\)\)\);"
@@ -765,7 +632,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
     st_indent = st_match.group("indent")
     startup_replacement = (
         f"{st_indent}const int startup_cap =\n"
-        f"{st_indent}    video_content_type_ == {screen_content_enum}\n"
+        f"{st_indent}    video_content_type_ == MiniRtcVideoContentTypeScreenContent\n"
         f"{st_indent}        ? GetMaxPixelsForQuality()\n"
         f"{st_indent}        : std::min(1280 * 720, GetMaxPixelsForQuality());\n"
         f"{st_indent}const int max_pixels = static_cast<int>(std::min<int64_t>(\n"
@@ -779,11 +646,11 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5f: Keep native resolution across all degradation preferences for ScreenContent in GetResolution.
+    # 5e: Keep native resolution across all degradation preferences for ScreenContent in GetResolution.
     get_res_pattern = (
         r"(?P<indent>[ \t]*)int64_t estimated_pixels = max_pixels;\n"
-        r"[ \t]*if \(video_degradation_preference_ != " + re.escape(pref_prefix) + r"MaintainResolution\) \{\n"
-        r"[ \t]*if \(video_content_type_ == " + re.escape(screen_content_enum) + r"\) \{\n"
+        r"[ \t]*if \(video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution\) \{\n"
+        r"[ \t]*if \(video_content_type_ == MiniRtcVideoContentTypeScreenContent\) \{\n"
         r"(?:.*?\n)*?"
         r"[ \t]*\} else \{\n"
         r"(?P<camera_branch>[ \t]*estimated_pixels = [\s\S]*?;)\n"
@@ -802,8 +669,8 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         f"{gr_indent}int64_t estimated_pixels = max_pixels;\n"
         f"{gr_indent}// Preserve native desktop resolution across all degradation preferences;\n"
         f"{gr_indent}// video quality controls bitrate scaling and QP instead of downscaling pixels.\n"
-        f"{gr_indent}if (video_content_type_ != {screen_content_enum} &&\n"
-        f"{gr_indent}    video_degradation_preference_ != {pref_prefix}MaintainResolution) {{\n"
+        f"{gr_indent}if (video_content_type_ != MiniRtcVideoContentTypeScreenContent &&\n"
+        f"{gr_indent}    video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution) {{\n"
         f"{camera_branch}\n"
         f"{gr_indent}  estimated_pixels = std::clamp<int64_t>(estimated_pixels, min_pixels, max_pixels);\n"
         f"{gr_indent}}}"
@@ -816,23 +683,23 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5g: Block encode-time & bandwidth step-down resolution downgrades in GetNextLowerResolution.
+    # 5f: Block encode-time & bandwidth step-down resolution downgrades in GetNextLowerResolution.
     next_lower_pattern = (
         r"std::pair<int, int> ResolutionAdapter::GetNextLowerResolution\(int current_w,\n"
         r"[ \t]*int current_h,\n"
         r"[ \t]*int source_w,\n"
         r"[ \t]*int source_h\) \{\n"
-        r"[ \t]*auto limits = GetBitrateLimits\(\);"
+        r"[ \t]*if \(current_w <= 0 \|\| current_h <= 0 \|\| source_w <= 0 \|\| source_h <= 0\) \{"
     )
     next_lower_replacement = (
         "std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,\n"
         "                                                              int current_h,\n"
         "                                                              int source_w,\n"
         "                                                              int source_h) {\n"
-        f"  if (video_content_type_ == {screen_content_enum}) {{\n"
+        "  if (video_content_type_ == MiniRtcVideoContentTypeScreenContent) {\n"
         "    return {-1, -1};\n"
         "  }\n"
-        "  auto limits = GetBitrateLimits();"
+        "  if (current_w <= 0 || current_h <= 0 || source_w <= 0 || source_h <= 0) {"
     )
     updated = replace_exact_once(
         updated,
@@ -846,25 +713,23 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         [
             "ScreenQualityBitrateScale(MiniRtcVideoQuality quality)",
+            "video_bitrate::ScreenRateAt60(pixels) * ScreenQualityBitrateScale(video_quality_)",
             "Preserve native desktop resolution across all degradation preferences",
-            f"if (video_content_type_ == {screen_content_enum}) {{\n    return {{-1, -1}};",
+            "if (video_content_type_ == MiniRtcVideoContentTypeScreenContent) {\n    return {-1, -1};",
         ],
         path=path,
         description="resolution_adapter native resolution lock and bitrate scaling",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    print(f"[OK] Patched {path}")
     return path
 
 
-def patch_desktop_startup(src_dir: Path) -> Path | None:
-    """Patch 6: Disable v1.7.13 DesktopStartup initial pixel caps (270p/360p/540p)."""
+def patch_desktop_startup(src_dir: Path) -> Path:
+    """Patch 6: Disable DesktopStartup initial pixel caps (270p/360p/540p)."""
     path = src_dir / "transport/desktop_startup.h"
-    if not path.is_file():
-        print(f"[INFO] Skipping {path} (not present in this older MiniRTC revision)")
-        return None
-
     text, eol = read_text_preserve_eol(path)
+
     pattern = (
         r"(?P<indent>[ \t]*)static Limit InitialLimit\(bool relay, int64_t bps, int64_t rtt_ms\) \{\n"
         r"(?:.*?\n)*?"
@@ -941,14 +806,12 @@ def patch_ice_transport_controller(src_dir: Path) -> Path:
     """Patch 7: Disable keyframe byte-budget resolution downscaling in Balanced mode."""
     path = src_dir / "transport/ice_transport_controller.cpp"
     text, eol = read_text_preserve_eol(path)
-    screen_content_enum = detect_screen_content_enum(text, path)
-    pref_prefix = degradation_pref_prefix(screen_content_enum)
 
     pattern = (
         r"bool UsesKeyframeSizeBudget\(const MediaCodecConfig& config\) \{\n"
-        r"[ \t]*return config\.video_content_type == " + re.escape(screen_content_enum) + r" &&\n"
+        r"[ \t]*return config\.video_content_type == MiniRtcVideoContentTypeScreenContent &&\n"
         r"[ \t]*config\.video_degradation_preference !=\n"
-        r"[ \t]*" + re.escape(pref_prefix) + r"MaintainResolution;\n"
+        r"[ \t]*MiniRtcVideoDegradationPreferenceMaintainResolution;\n"
         r"\}"
     )
     replacement = (
@@ -972,21 +835,14 @@ def patch_ice_transport_controller(src_dir: Path) -> Path:
         description="ice_transport_controller UsesKeyframeSizeBudget disable",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    print(f"[OK] Patched {path}")
     return path
 
 
-def patch_encoder_sample_clock(src_dir: Path) -> Path | None:
+def patch_encoder_sample_clock(src_dir: Path) -> Path:
     """Patch 8: Clamp multi-second idle PTS gaps in EncoderSampleClock (AMD AMF & WMF) to 167 ms."""
     path = src_dir / "media/video/encode/encoder_input_timing.h"
-    if not path.is_file():
-        print(f"[INFO] Skipping {path} (not present in this MiniRTC revision)")
-        return None
-
     text, eol = read_text_preserve_eol(path)
-    if "class EncoderSampleClock" not in text:
-        print(f"[INFO] Skipping {path} (EncoderSampleClock not present)")
-        return None
 
     pattern = (
         r"(?P<indent>[ \t]*)time_100ns_ \+=\n"
@@ -1027,29 +883,22 @@ def patch_encoder_sample_clock(src_dir: Path) -> Path | None:
     return path
 
 
-def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
-    """Patch 9: Extend 167ms VBV + PrefersAdmissionFrameRate + 30fps floor to NVENC AV1 ScreenContent."""
+def patch_nvidia_video_encoder(src_dir: Path) -> Path:
+    """Patch 9: Extend desktop VBV + PrefersAdmissionFrameRate + SetInputFrameRate to NVENC AV1 ScreenContent."""
     path = src_dir / "media/video/encode/nvcodec/nvidia_video_encoder.cpp"
-    if not path.is_file():
-        print(f"[INFO] Skipping {path} (not present in this MiniRTC revision)")
-        return None
-
     text, eol = read_text_preserve_eol(path)
-    if "ConfigureDesktopBuffer" not in text or "UsesDesktopFrameBudget" not in text:
-        print(f"[INFO] Skipping {path} (ConfigureDesktopBuffer not present in this older MiniRTC revision)")
-        return None
 
-    screen_content_enum = detect_screen_content_enum(text, path)
-
-    # 9a: Apply ConfigureDesktopBuffer (167ms VBV) to all ScreenContent codecs (including AV1) in InitBackend,
+    # 9a: Apply ConfigureDesktopBuffer to all ScreenContent codecs (including AV1) in InitBackend,
     #     while keeping H.264/H.265 0..51 maxQP strictly gated by UsesDesktopFrameBudget().
     init_buf_pattern = (
         r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
         r"(?P<body>(?:[ \t]*//.*\n)*"
         r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpIntra = codec_ == VideoCodecType::H264 \? 44 : 45;\n"
         r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpInterP = max_delta_qp_;\n"
-        r"[ \t]*ConfigureDesktopBuffer\(encodeConfig\.rcParams\);\n)"
-        r"[ \t]*\}"
+        r"[ \t]*ConfigureDesktopBuffer\(encodeConfig\.rcParams, balanced_hevc, max_fps_\);\n"
+        r"(?:.*?\n)*?"
+        r"#endif\n)"
+        r"(?P=indent)\}"
     )
     ib_match = re.search(init_buf_pattern, text)
     if not ib_match:
@@ -1061,15 +910,15 @@ def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
         f"{indent}if (UsesDesktopFrameBudget()) {{\n"
         f"{ib_match.group('body')}"
         f"{indent}}} else if (desktop) {{\n"
-        f"{indent}  // Also bound NVENC AV1 desktop VBV (~167 ms) without touching AV1's 0..255 QP range.\n"
-        f"{indent}  ConfigureDesktopBuffer(encodeConfig.rcParams);\n"
+        f"{indent}  // Also bound NVENC AV1 desktop VBV without touching AV1's 0..255 QP range.\n"
+        f"{indent}  ConfigureDesktopBuffer(encodeConfig.rcParams, false, max_fps_);\n"
         f"{indent}}}"
     )
     updated = replace_exact_once(
         text,
         init_buf_pattern,
         init_buf_replacement,
-        description="apply 167ms desktop VBV buffer to NVENC AV1 ScreenContent in InitBackend",
+        description="apply desktop VBV buffer to NVENC AV1 ScreenContent in InitBackend",
         path=path,
     )
 
@@ -1077,7 +926,7 @@ def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
     reconfig_pattern = (
         r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
         r"[ \t]*encode_config\.rcParams\.maxQP\.qpInterP = max_delta_qp;\n"
-        r"[ \t]*ConfigureDesktopBuffer\(encode_config\.rcParams\);\n"
+        r"[ \t]*ConfigureDesktopBuffer\(encode_config\.rcParams, UsesBalancedDesktopHevc\(\), fps\);\n"
         r"[ \t]*\}"
     )
     rc_match = re.search(reconfig_pattern, updated)
@@ -1089,21 +938,21 @@ def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
     reconfig_replacement = (
         f"{rc_indent}if (UsesDesktopFrameBudget()) {{\n"
         f"{rc_indent}  encode_config.rcParams.maxQP.qpInterP = max_delta_qp;\n"
-        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams);\n"
-        f"{rc_indent}}} else if (initial_config_.video_content_type == {screen_content_enum}) {{\n"
-        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams);\n"
+        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams, UsesBalancedDesktopHevc(), fps);\n"
+        f"{rc_indent}}} else if (initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {{\n"
+        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams, false, fps);\n"
         f"{rc_indent}}}"
     )
     updated = replace_exact_once(
         updated,
         reconfig_pattern,
         reconfig_replacement,
-        description="apply 167ms desktop VBV buffer to NVENC AV1 ScreenContent in ReconfigureRate",
+        description="apply desktop VBV buffer to NVENC AV1 ScreenContent in ReconfigureRate",
         path=path,
     )
 
     # 9c: Extend SupportsInputFrameRateUpdates / PrefersAdmissionFrameRate / SetInputFrameRate
-    #     to all ScreenContent codecs (so NVENC AV1 also avoids idle 1 fps burst).
+    #     to all ScreenContent codecs (including AV1).
     fps_methods_pattern = (
         r"bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates\(\) const \{\n"
         r"[ \t]*return fallback_ \? fallback_->SupportsInputFrameRateUpdates\(\) : UsesDesktopFrameBudget\(\);\n"
@@ -1117,53 +966,48 @@ def patch_nvidia_video_encoder(src_dir: Path) -> Path | None:
     )
     fps_methods_replacement = (
         "bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {\n"
-        f"  return fallback_ ? fallback_->SupportsInputFrameRateUpdates()\n"
-        f"                   : initial_config_.video_content_type == {screen_content_enum};\n"
+        "  return fallback_ ? fallback_->SupportsInputFrameRateUpdates()\n"
+        "                   : initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
         "}\n\n"
         "bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {\n"
-        f"  return fallback_ ? fallback_->PrefersAdmissionFrameRate()\n"
-        f"                   : initial_config_.video_content_type == {screen_content_enum};\n"
+        "  return fallback_ ? fallback_->PrefersAdmissionFrameRate()\n"
+        "                   : initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
         "}\n\n"
         "int NvidiaVideoEncoder::SetInputFrameRate(int fps) {\n"
         "  if (fallback_) return fallback_->SetInputFrameRate(fps);\n"
-        f"  if (!encoder_ || initial_config_.video_content_type != {screen_content_enum} || fps <= 0) return -1;"
+        "  if (!encoder_ || initial_config_.video_content_type != MiniRtcVideoContentTypeScreenContent || fps <= 0) return -1;"
     )
     updated = replace_exact_once(
         updated,
         fps_methods_pattern,
         fps_methods_replacement,
-        description="enable PrefersAdmissionFrameRate and 30fps floor for all NVENC ScreenContent codecs including AV1",
+        description="enable PrefersAdmissionFrameRate and input fps updates for all NVENC ScreenContent codecs including AV1",
         path=path,
     )
 
     assert_contains(
         updated,
         [
-            "Also bound NVENC AV1 desktop VBV (~167 ms)",
-            f"initial_config_.video_content_type != {screen_content_enum}",
+            "Also bound NVENC AV1 desktop VBV without touching AV1's 0..255 QP range.",
+            "ConfigureDesktopBuffer(encode_config.rcParams, false, fps);",
+            "initial_config_.video_content_type != MiniRtcVideoContentTypeScreenContent",
         ],
         path=path,
         description="nvidia_video_encoder AV1 desktop VBV and admission FPS",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (enum={screen_content_enum})")
+    print(f"[OK] Patched {path}")
     return path
 
 
 def patch_videotoolbox_encoder(src_dir: Path) -> Path:
-    """Patch 10: Enable full-time BaseFrameQP closed-loop control, clamp idle PTS gaps (<=167 ms), and floor SetInputFrameRate (>=30) on macOS."""
+    """Patch 10: Enable decoupled R-Q BaseFrameQP closed-loop control, clamp idle PTS gaps (<=167 ms), and floor SetInputFrameRate (>=30) on macOS."""
     path = src_dir / "media/video/encode/video_toolbox/video_toolbox_encoder.mm"
     text, eol = read_text_preserve_eol(path)
-    fps_field = "expected_fps_" if "expected_fps_" in text else "max_fps_"
-    has_base_frame_qp = (
-        "FrameQPOption(" in text
-        and "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe)" in text
-    )
 
-    # 10a: Add <cmath> (for std::log2 / std::lround in decoupled BaseFrameQP) and
-    #      captured_timestamp (+ encoded_qp when BaseFrameQP is present) to FrameCallbackContext.
+    # 10a: Add <cmath> (for std::log2 / std::lround) and captured_timestamp + encoded_qp to FrameCallbackContext.
     updated = text
-    if has_base_frame_qp and "#include <cmath>" not in updated:
+    if "#include <cmath>" not in updated:
         updated = replace_exact_once(
             updated,
             r"#include <atomic>",
@@ -1182,13 +1026,12 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not ctx_match:
         raise PatchError(f"[{path}] Could not locate FrameCallbackContext struct.")
     ctx_indent = ctx_match.group("indent")
-    ctx_qp_field = f"\n{ctx_indent}  int encoded_qp = 0;" if has_base_frame_qp else ""
     ctx_replacement = (
         f"{ctx_indent}struct FrameCallbackContext {{\n"
         f"{ctx_indent}  function<int(const EncodedFrame&)> callback;\n"
         f"{ctx_indent}  uint64_t generation = 0;\n"
-        f"{ctx_indent}  int64_t captured_timestamp = 0;"
-        f"{ctx_qp_field}\n"
+        f"{ctx_indent}  int64_t captured_timestamp = 0;\n"
+        f"{ctx_indent}  int encoded_qp = 0;\n"
         f"{ctx_indent}}};"
     )
     updated = replace_exact_once(
@@ -1199,7 +1042,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10b: Update RegisterFrameCallback declaration and add encoder PTS / BaseFrameQP members.
+    # 10b: Update RegisterFrameCallback declaration and add encoder PTS / BaseFrameQP state members.
     reg_decl_pattern = (
         r"(?P<indent>[ \t]*)void\* RegisterFrameCallback\(\n"
         r"[ \t]*function<int\(const EncodedFrame&\)> callback\);"
@@ -1208,19 +1051,12 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not rd_match:
         raise PatchError(f"[{path}] Could not locate RegisterFrameCallback declaration.")
     rd_indent = rd_match.group("indent")
-    if has_base_frame_qp:
-        reg_decl_replacement = (
-            f"{rd_indent}void* RegisterFrameCallback(\n"
-            f"{rd_indent}    function<int(const EncodedFrame&)> callback,\n"
-            f"{rd_indent}    int64_t captured_timestamp,\n"
-            f"{rd_indent}    int encoded_qp = 0);"
-        )
-    else:
-        reg_decl_replacement = (
-            f"{rd_indent}void* RegisterFrameCallback(\n"
-            f"{rd_indent}    function<int(const EncodedFrame&)> callback,\n"
-            f"{rd_indent}    int64_t captured_timestamp);"
-        )
+    reg_decl_replacement = (
+        f"{rd_indent}void* RegisterFrameCallback(\n"
+        f"{rd_indent}    function<int(const EncodedFrame&)> callback,\n"
+        f"{rd_indent}    int64_t captured_timestamp,\n"
+        f"{rd_indent}    int encoded_qp = 0);"
+    )
     updated = replace_exact_once(
         updated,
         reg_decl_pattern,
@@ -1234,21 +1070,16 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not sm_match:
         raise PatchError(f"[{path}] Could not locate seq_ member in VideoToolboxEncoder::Impl.")
     sm_indent = sm_match.group("indent")
-    window_members = (
-        f"\n{sm_indent}std::atomic<uint64_t> window_encoded_bytes_{{0}};\n"
+    seq_member_replacement = (
+        f"{sm_indent}int seq_ = 0;\n"
+        f"{sm_indent}int64_t last_capture_us_ = -1;\n"
+        f"{sm_indent}int64_t encoder_pts_us_ = 0;\n"
+        f"{sm_indent}std::atomic<uint64_t> window_encoded_bytes_{{0}};\n"
         f"{sm_indent}std::atomic<uint64_t> last_delta_feedback_{{0}};\n"
         f"{sm_indent}double bucket_bytes_ = 0.0;\n"
         f"{sm_indent}int64_t last_bucket_ms_ = 0;\n"
         f"{sm_indent}double active_fps_ = 0.0;\n"
         f"{sm_indent}double base_qp_ = 0.0;"
-        if has_base_frame_qp
-        else ""
-    )
-    seq_member_replacement = (
-        f"{sm_indent}int seq_ = 0;\n"
-        f"{sm_indent}int64_t last_capture_us_ = -1;\n"
-        f"{sm_indent}int64_t encoder_pts_us_ = 0;"
-        f"{window_members}"
     )
     updated = replace_exact_once(
         updated,
@@ -1258,30 +1089,29 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10c: Restore limit_desktop_refresh_ in v1.7.13-1 Balanced mode (when present).
-    if "limit_desktop_refresh_ =" in updated:
-        ldr_pattern = (
-            r"(?P<indent>[ \t]*)limit_desktop_refresh_ = hevc_ && config\.UseDesktopRealtimeRateControl\(\) &&\n"
-            r"[ \t]*config\.video_degradation_preference ==\n"
-            r"[ \t]*(?:MiniRtcVideoDegradationPreference::|MiniRtcVideoDegradationPreference)MaintainResolution;"
-        )
-        ldr_match = re.search(ldr_pattern, updated)
-        if not ldr_match:
-            raise PatchError(f"[{path}] Could not locate limit_desktop_refresh_ initialization.")
-        ldr_indent = ldr_match.group("indent")
-        ldr_replacement = (
-            f"{ldr_indent}// Keep HEVC desktop refresh rate protection active in v1.7.13+ Balanced mode.\n"
-            f"{ldr_indent}limit_desktop_refresh_ = hevc_ && config.UseDesktopRealtimeRateControl();"
-        )
-        updated = replace_exact_once(
-            updated,
-            ldr_pattern,
-            ldr_replacement,
-            description="restore limit_desktop_refresh_ on Balanced desktop mode",
-            path=path,
-        )
+    # 10c: Restore limit_desktop_refresh_ in Balanced mode.
+    ldr_pattern = (
+        r"(?P<indent>[ \t]*)limit_desktop_refresh_ = hevc_ && config\.UseDesktopRealtimeRateControl\(\) &&\n"
+        r"[ \t]*config\.video_degradation_preference ==\n"
+        r"[ \t]*MiniRtcVideoDegradationPreferenceMaintainResolution;"
+    )
+    ldr_match = re.search(ldr_pattern, updated)
+    if not ldr_match:
+        raise PatchError(f"[{path}] Could not locate limit_desktop_refresh_ initialization.")
+    ldr_indent = ldr_match.group("indent")
+    ldr_replacement = (
+        f"{ldr_indent}// Keep HEVC desktop refresh rate protection active in v1.7.13+ Balanced mode.\n"
+        f"{ldr_indent}limit_desktop_refresh_ = hevc_ && config.UseDesktopRealtimeRateControl();"
+    )
+    updated = replace_exact_once(
+        updated,
+        ldr_pattern,
+        ldr_replacement,
+        description="restore limit_desktop_refresh_ on Balanced desktop mode",
+        path=path,
+    )
 
-    # 10d: Reset encoder PTS timeline inside ResetCodecState().
+    # 10d: Reset encoder PTS timeline and BaseFrameQP state inside ResetCodecState().
     reset_pattern = (
         r"(?P<head>void VideoToolboxEncoder::Impl::ResetCodecState\(\) \{\n"
         r"(?:[ \t]*//.*\n)*"
@@ -1290,21 +1120,16 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     reset_match = re.search(reset_pattern, updated)
     if not reset_match:
         raise PatchError(f"[{path}] Could not locate VideoToolboxEncoder::Impl::ResetCodecState.")
-    window_reset = (
-        "\n  window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
+    reset_replacement = (
+        f"{reset_match.group('head')}\n"
+        "  last_capture_us_ = -1;\n"
+        "  encoder_pts_us_ = 0;\n"
+        "  window_encoded_bytes_.store(0, std::memory_order_relaxed);\n"
         "  last_delta_feedback_.store(0, std::memory_order_relaxed);\n"
         "  bucket_bytes_ = 0.0;\n"
         "  last_bucket_ms_ = 0;\n"
         "  active_fps_ = 0.0;\n"
         "  base_qp_ = 0.0;"
-        if has_base_frame_qp
-        else ""
-    )
-    reset_replacement = (
-        f"{reset_match.group('head')}\n"
-        "  last_capture_us_ = -1;\n"
-        "  encoder_pts_us_ = 0;"
-        f"{window_reset}"
     )
     updated = replace_exact_once(
         updated,
@@ -1314,179 +1139,177 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10d2: Enable Apple Silicon HEVC BaseFrameQP closed-loop control from frame 0 (no low-bitrate gate),
-    #       using decoupled (encoded_qp, bytes) R-Q estimation + bounded proportional leaky-bucket drain
-    #       so scroll start neither spikes bitrate nor winds up into QP 47-51 blur.
-    if has_base_frame_qp:
-        reset_res_pattern = (
-            r"(?P<indent>[ \t]*)ResetCodecState\(\);\n"
-            r"[ \t]*resolution_snapshot_\.store\("
-        )
-        rr_match = re.search(reset_res_pattern, updated)
-        if not rr_match:
-            raise PatchError(f"[{path}] Could not locate ResetCodecState() call in ResetEncodeResolution.")
-        rr_indent = rr_match.group("indent")
-        reset_res_replacement = (
-            f"{rr_indent}ResetCodecState();\n"
-            f"{rr_indent}if (limit_desktop_refresh_ && low_latency_active_) {{\n"
-            f"{rr_indent}  frame_qp_option_ = FrameQPOption(session_);\n"
-            f"{rr_indent}  if (frame_qp_option_) {{\n"
-            f'{rr_indent}    LOG_INFO("VideoToolbox HEVC BaseFrameQP decoupled R-Q closed-loop enabled ({{}}x{{}}, bitrate_bps={{}})",\n'
-            f"{rr_indent}             width_, height_, average_bitrate_);\n"
-            f"{rr_indent}  }}\n"
-            f"{rr_indent}}}\n"
-            f"{rr_indent}resolution_snapshot_.store("
-        )
-        updated = replace_exact_once(
-            updated,
-            reset_res_pattern,
-            reset_res_replacement,
-            description="enable BaseFrameQP closed-loop from frame 0 in ResetEncodeResolution",
-            path=path,
-        )
+    # 10d2: Enable Apple Silicon HEVC BaseFrameQP closed-loop control from frame 0,
+    #       using decoupled (encoded_qp, bytes) R-Q estimation + bounded proportional leaky-bucket drain.
+    reset_res_pattern = (
+        r"(?P<indent>[ \t]*)ResetCodecState\(\);\n"
+        r"[ \t]*resolution_snapshot_\.store\("
+    )
+    rr_match = re.search(reset_res_pattern, updated)
+    if not rr_match:
+        raise PatchError(f"[{path}] Could not locate ResetCodecState() call in ResetEncodeResolution.")
+    rr_indent = rr_match.group("indent")
+    reset_res_replacement = (
+        f"{rr_indent}ResetCodecState();\n"
+        f"{rr_indent}if (limit_desktop_refresh_ && low_latency_active_) {{\n"
+        f"{rr_indent}  frame_qp_option_ = FrameQPOption(session_);\n"
+        f"{rr_indent}  if (frame_qp_option_) {{\n"
+        f'{rr_indent}    LOG_INFO("VideoToolbox HEVC BaseFrameQP decoupled R-Q closed-loop enabled ({{}}x{{}}, bitrate_bps={{}})",\n'
+        f"{rr_indent}             width_, height_, average_bitrate_);\n"
+        f"{rr_indent}  }}\n"
+        f"{rr_indent}}}\n"
+        f"{rr_indent}resolution_snapshot_.store("
+    )
+    updated = replace_exact_once(
+        updated,
+        reset_res_pattern,
+        reset_res_replacement,
+        description="enable BaseFrameQP closed-loop from frame 0 in ResetEncodeResolution",
+        path=path,
+    )
 
-        next_qp_pattern = (
-            r"int VideoToolboxEncoder::Impl::NextFrameQp\(bool keyframe\) \{\n"
-            r"[\s\S]*?"
-            r"[ \t]*return frame_qp_;\n"
-            r"\}"
-        )
-        next_qp_replacement = (
-            "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe) {\n"
-            "  (void)last_delta_bytes_.exchange(0, std::memory_order_relaxed);\n"
-            "  const uint64_t recent_bytes =\n"
-            "      window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
-            "  const uint64_t delta_feedback =\n"
-            "      last_delta_feedback_.exchange(0, std::memory_order_relaxed);\n"
-            "  const auto now = clock_->CurrentTimeMs();\n"
-            "  const int64_t dt_ms =\n"
-            "      last_frame_qp_ms_ > 0 ? std::max<int64_t>(0, now - last_frame_qp_ms_) : 0;\n"
-            "  const bool sparse = last_frame_qp_ms_ > 0 && dt_ms >= 500;\n"
-            "  last_frame_qp_ms_ = now;\n"
-            "  // Track smoothed active capture fps (bounded to [min(30, max_fps_), max_fps_]):\n"
-            "  // fast upward rise curbs bursts on 35->60 fps jumps, while gentle downward decay\n"
-            "  // avoids starving per-frame quality when macOS SCK delivers 30-40 fps.\n"
-            "  const int ceiling_fps = std::max(1, max_fps_);\n"
-            "  const int min_active_fps = std::min(30, ceiling_fps);\n"
-            "  const int default_fps = std::clamp(expected_fps_, min_active_fps, ceiling_fps);\n"
-            "  if (active_fps_ <= 0.0 || sparse) {\n"
-            "    active_fps_ = static_cast<double>(default_fps);\n"
-            "  } else if (dt_ms > 0 && dt_ms < 200) {\n"
-            "    const double inst_fps = std::clamp(\n"
-            "        1000.0 / static_cast<double>(dt_ms),\n"
-            "        static_cast<double>(min_active_fps),\n"
-            "        static_cast<double>(ceiling_fps));\n"
-            "    const double alpha = inst_fps > active_fps_ ? 0.50 : 0.25;\n"
-            "    active_fps_ = active_fps_ * (1.0 - alpha) + inst_fps * alpha;\n"
-            "  }\n"
-            "  const double fps = std::clamp(\n"
-            "      active_fps_, static_cast<double>(min_active_fps),\n"
-            "      static_cast<double>(ceiling_fps));\n"
-            "  const double budget_d =\n"
-            "      std::max(1.0, static_cast<double>(average_bitrate_) / (8.0 * fps));\n"
-            "  // Update per-frame leaky bucket using real elapsed time.\n"
-            "  const int64_t elapsed_ms =\n"
-            "      last_bucket_ms_ > 0 ? std::clamp<int64_t>(now - last_bucket_ms_, 0, 500) : 0;\n"
-            "  last_bucket_ms_ = now;\n"
-            "  if (average_bitrate_ > 0 && elapsed_ms > 0) {\n"
-            "    const double leak_bytes =\n"
-            "        static_cast<double>(average_bitrate_) * static_cast<double>(elapsed_ms) / 8000.0;\n"
-            "    bucket_bytes_ = std::max(0.0, bucket_bytes_ - leak_bytes);\n"
-            "  }\n"
-            "  bucket_bytes_ =\n"
-            "      std::min(bucket_bytes_ + static_cast<double>(recent_bytes), budget_d * 8.0);\n"
-            "  const double bucket_ratio = bucket_bytes_ / budget_d;\n"
-            "  const auto pixels = std::max<int64_t>(1, int64_t(width_) * height_);\n"
-            "  // Keep static desktop QP floor at 28..32 (crisp Retina text without a massive\n"
-            "  // first-frame motion burst when scrolling starts).\n"
-            "  const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);\n"
-            "  if (base_qp_ <= 0.0) {\n"
-            "    base_qp_ = static_cast<double>(std::clamp(std::max(floor, RefreshQp()), floor, 46));\n"
-            "  } else {\n"
-            "    base_qp_ = std::clamp(base_qp_, static_cast<double>(floor), 48.0);\n"
-            "  }\n"
-            "  if (keyframe) {\n"
-            "    int key_qp = std::clamp(\n"
-            "        std::max(static_cast<int>(std::lround(base_qp_)), RefreshQp()),\n"
-            "        floor, 48);\n"
-            "    if (bucket_ratio > 2.0) {\n"
-            "      const int pen = std::min(\n"
-            "          3, static_cast<int>(std::lround(1.5 * std::log2(bucket_ratio / 2.0))));\n"
-            "      key_qp = std::min(50, key_qp + pen);\n"
-            "    }\n"
-            "    frame_qp_ = key_qp;\n"
-            "    small_frames_ = 0;\n"
-            "    return frame_qp_;\n"
-            "  }\n"
-            "  // Estimate unbiased equilibrium base_qp_ from the exact (encoded_qp, bytes)\n"
-            "  // pair of the completed delta frame: prevents in-flight async double-counting\n"
-            "  // and automatically cancels out the temporary proportional bucket_penalty.\n"
-            "  if (delta_feedback != 0) {\n"
-            "    const int completed_qp = static_cast<int>((delta_feedback >> 48) & 0xFFU);\n"
-            "    const uint64_t completed_bytes = delta_feedback & 0x0000FFFFFFFFFFFFULL;\n"
-            "    if (completed_qp > 0 && completed_bytes > 0) {\n"
-            "      const double completed_ratio = static_cast<double>(completed_bytes) / budget_d;\n"
-            "      const double slope = completed_ratio >= 1.0 ? 5.0 : 6.0;\n"
-            "      const double implied_qp = std::clamp(\n"
-            "          static_cast<double>(completed_qp) +\n"
-            "              slope * std::log2(std::max(0.05, completed_ratio)),\n"
-            "          static_cast<double>(floor), 48.0);\n"
-            "      if (implied_qp > base_qp_) {\n"
-            "        base_qp_ = base_qp_ + 0.80 * (implied_qp - base_qp_);\n"
-            "      } else if (implied_qp < base_qp_) {\n"
-            "        const double step_cap =\n"
-            "            sparse ? 4.0\n"
-            "                   : (bucket_ratio < 2.5 ? 2.5\n"
-            "                                         : (bucket_ratio < 4.5 ? 1.25 : 0.5));\n"
-            "        const double delta = std::min(step_cap, 0.45 * (base_qp_ - implied_qp));\n"
-            "        base_qp_ = std::max(static_cast<double>(floor), base_qp_ - delta);\n"
-            "      }\n"
-            "    }\n"
-            "  } else if (sparse && bucket_ratio < 1.0) {\n"
-            "    base_qp_ = std::max(static_cast<double>(floor), base_qp_ - 2.0);\n"
-            "  }\n"
-            "  // Add a bounded, non-integrating proportional bucket penalty so VBV bursts\n"
-            "  // drain smoothly without winding up base_qp_ into QP 47-51 initial blur.\n"
-            "  double bucket_penalty = 0.0;\n"
-            "  if (bucket_ratio > 2.0) {\n"
-            "    bucket_penalty = std::min(3.5, 1.5 * std::log2(bucket_ratio / 2.0));\n"
-            "  }\n"
-            "  frame_qp_ = std::clamp(\n"
-            "      static_cast<int>(std::lround(base_qp_ + bucket_penalty)), floor, 51);\n"
-            "  small_frames_ = 0;\n"
-            "  return frame_qp_;\n"
-            "}"
-        )
-        updated = replace_exact_once(
-            updated,
-            next_qp_pattern,
-            next_qp_replacement,
-            description="upgrade NextFrameQp with decoupled (encoded_qp, bytes) R-Q estimation and bounded proportional bucket drain",
-            path=path,
-        )
+    next_qp_pattern = (
+        r"int VideoToolboxEncoder::Impl::NextFrameQp\(bool keyframe\) \{\n"
+        r"[\s\S]*?"
+        r"[ \t]*return frame_qp_;\n"
+        r"\}"
+    )
+    next_qp_replacement = (
+        "int VideoToolboxEncoder::Impl::NextFrameQp(bool keyframe) {\n"
+        "  (void)last_delta_bytes_.exchange(0, std::memory_order_relaxed);\n"
+        "  const uint64_t recent_bytes =\n"
+        "      window_encoded_bytes_.exchange(0, std::memory_order_relaxed);\n"
+        "  const uint64_t delta_feedback =\n"
+        "      last_delta_feedback_.exchange(0, std::memory_order_relaxed);\n"
+        "  const auto now = clock_->CurrentTimeMs();\n"
+        "  const int64_t dt_ms =\n"
+        "      last_frame_qp_ms_ > 0 ? std::max<int64_t>(0, now - last_frame_qp_ms_) : 0;\n"
+        "  const bool sparse = last_frame_qp_ms_ > 0 && dt_ms >= 500;\n"
+        "  last_frame_qp_ms_ = now;\n"
+        "  // Track smoothed active capture fps (bounded to [min(30, max_fps_), max_fps_]):\n"
+        "  // fast upward rise curbs bursts on 35->60 fps jumps, while gentle downward decay\n"
+        "  // avoids starving per-frame quality when macOS SCK delivers 30-40 fps.\n"
+        "  const int ceiling_fps = std::max(1, max_fps_);\n"
+        "  const int min_active_fps = std::min(30, ceiling_fps);\n"
+        "  const int default_fps = std::clamp(expected_fps_, min_active_fps, ceiling_fps);\n"
+        "  if (active_fps_ <= 0.0 || sparse) {\n"
+        "    active_fps_ = static_cast<double>(default_fps);\n"
+        "  } else if (dt_ms > 0 && dt_ms < 200) {\n"
+        "    const double inst_fps = std::clamp(\n"
+        "        1000.0 / static_cast<double>(dt_ms),\n"
+        "        static_cast<double>(min_active_fps),\n"
+        "        static_cast<double>(ceiling_fps));\n"
+        "    const double alpha = inst_fps > active_fps_ ? 0.50 : 0.25;\n"
+        "    active_fps_ = active_fps_ * (1.0 - alpha) + inst_fps * alpha;\n"
+        "  }\n"
+        "  const double fps = std::clamp(\n"
+        "      active_fps_, static_cast<double>(min_active_fps),\n"
+        "      static_cast<double>(ceiling_fps));\n"
+        "  const double budget_d =\n"
+        "      std::max(1.0, static_cast<double>(average_bitrate_) / (8.0 * fps));\n"
+        "  // Update per-frame leaky bucket using real elapsed time.\n"
+        "  const int64_t elapsed_ms =\n"
+        "      last_bucket_ms_ > 0 ? std::clamp<int64_t>(now - last_bucket_ms_, 0, 500) : 0;\n"
+        "  last_bucket_ms_ = now;\n"
+        "  if (average_bitrate_ > 0 && elapsed_ms > 0) {\n"
+        "    const double leak_bytes =\n"
+        "        static_cast<double>(average_bitrate_) * static_cast<double>(elapsed_ms) / 8000.0;\n"
+        "    bucket_bytes_ = std::max(0.0, bucket_bytes_ - leak_bytes);\n"
+        "  }\n"
+        "  bucket_bytes_ =\n"
+        "      std::min(bucket_bytes_ + static_cast<double>(recent_bytes), budget_d * 8.0);\n"
+        "  const double bucket_ratio = bucket_bytes_ / budget_d;\n"
+        "  const auto pixels = std::max<int64_t>(1, int64_t(width_) * height_);\n"
+        "  // Keep static desktop QP floor at 28..32 (crisp Retina text without a massive\n"
+        "  // first-frame motion burst when scrolling starts).\n"
+        "  const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);\n"
+        "  if (base_qp_ <= 0.0) {\n"
+        "    base_qp_ = static_cast<double>(std::clamp(std::max(floor, RefreshQp()), floor, 46));\n"
+        "  } else {\n"
+        "    base_qp_ = std::clamp(base_qp_, static_cast<double>(floor), 48.0);\n"
+        "  }\n"
+        "  if (keyframe) {\n"
+        "    int key_qp = std::clamp(\n"
+        "        std::max(static_cast<int>(std::lround(base_qp_)), RefreshQp()),\n"
+        "        floor, 48);\n"
+        "    if (bucket_ratio > 2.0) {\n"
+        "      const int pen = std::min(\n"
+        "          3, static_cast<int>(std::lround(1.5 * std::log2(bucket_ratio / 2.0))));\n"
+        "      key_qp = std::min(50, key_qp + pen);\n"
+        "    }\n"
+        "    frame_qp_ = key_qp;\n"
+        "    small_frames_ = 0;\n"
+        "    return frame_qp_;\n"
+        "  }\n"
+        "  // Estimate unbiased equilibrium base_qp_ from the exact (encoded_qp, bytes)\n"
+        "  // pair of the completed delta frame: prevents in-flight async double-counting\n"
+        "  // and automatically cancels out the temporary proportional bucket_penalty.\n"
+        "  if (delta_feedback != 0) {\n"
+        "    const int completed_qp = static_cast<int>((delta_feedback >> 48) & 0xFFU);\n"
+        "    const uint64_t completed_bytes = delta_feedback & 0x0000FFFFFFFFFFFFULL;\n"
+        "    if (completed_qp > 0 && completed_bytes > 0) {\n"
+        "      const double completed_ratio = static_cast<double>(completed_bytes) / budget_d;\n"
+        "      const double slope = completed_ratio >= 1.0 ? 5.0 : 6.0;\n"
+        "      const double implied_qp = std::clamp(\n"
+        "          static_cast<double>(completed_qp) +\n"
+        "              slope * std::log2(std::max(0.05, completed_ratio)),\n"
+        "          static_cast<double>(floor), 48.0);\n"
+        "      if (implied_qp > base_qp_) {\n"
+        "        base_qp_ = base_qp_ + 0.80 * (implied_qp - base_qp_);\n"
+        "      } else if (implied_qp < base_qp_) {\n"
+        "        const double step_cap =\n"
+        "            sparse ? 4.0\n"
+        "                   : (bucket_ratio < 2.5 ? 2.5\n"
+        "                                         : (bucket_ratio < 4.5 ? 1.25 : 0.5));\n"
+        "        const double delta = std::min(step_cap, 0.45 * (base_qp_ - implied_qp));\n"
+        "        base_qp_ = std::max(static_cast<double>(floor), base_qp_ - delta);\n"
+        "      }\n"
+        "    }\n"
+        "  } else if (sparse && bucket_ratio < 1.0) {\n"
+        "    base_qp_ = std::max(static_cast<double>(floor), base_qp_ - 2.0);\n"
+        "  }\n"
+        "  // Add a bounded, non-integrating proportional bucket penalty so VBV bursts\n"
+        "  // drain smoothly without winding up base_qp_ into QP 47-51 initial blur.\n"
+        "  double bucket_penalty = 0.0;\n"
+        "  if (bucket_ratio > 2.0) {\n"
+        "    bucket_penalty = std::min(3.5, 1.5 * std::log2(bucket_ratio / 2.0));\n"
+        "  }\n"
+        "  frame_qp_ = std::clamp(\n"
+        "      static_cast<int>(std::lround(base_qp_ + bucket_penalty)), floor, 51);\n"
+        "  small_frames_ = 0;\n"
+        "  return frame_qp_;\n"
+        "}"
+    )
+    updated = replace_exact_once(
+        updated,
+        next_qp_pattern,
+        next_qp_replacement,
+        description="upgrade NextFrameQp with decoupled (encoded_qp, bytes) R-Q estimation and bounded proportional bucket drain",
+        path=path,
+    )
 
-        narrow_pattern = (
-            r"(?P<indent>[ \t]*)const bool narrow = limit_desktop_refresh_ && low_latency_active_ &&\n"
-            r"[ \t]*average_bitrate_ > 0 && 8LL \* average_bitrate_ < 5LL \* width_ \* height_;"
-        )
-        n_match = re.search(narrow_pattern, updated)
-        if not n_match:
-            raise PatchError(f"[{path}] Could not locate VideoToolbox narrow BaseFrameQP gate.")
-        n_indent = n_match.group("indent")
-        narrow_replacement = (
-            f"{n_indent}// Keep BaseFrameQP closed-loop active across all desktop bitrates on Apple Silicon HEVC.\n"
-            f"{n_indent}const bool narrow = limit_desktop_refresh_ && low_latency_active_ && average_bitrate_ > 0;"
-        )
-        updated = replace_exact_once(
-            updated,
-            narrow_pattern,
-            narrow_replacement,
-            description="keep BaseFrameQP closed-loop enabled across all desktop bitrates",
-            path=path,
-        )
+    narrow_pattern = (
+        r"(?P<indent>[ \t]*)const bool narrow = limit_desktop_refresh_ && low_latency_active_ &&\n"
+        r"[ \t]*average_bitrate_ > 0 && 8LL \* average_bitrate_ < 5LL \* width_ \* height_;"
+    )
+    n_match = re.search(narrow_pattern, updated)
+    if not n_match:
+        raise PatchError(f"[{path}] Could not locate VideoToolbox narrow BaseFrameQP gate.")
+    n_indent = n_match.group("indent")
+    narrow_replacement = (
+        f"{n_indent}// Keep BaseFrameQP closed-loop active across all desktop bitrates on Apple Silicon HEVC.\n"
+        f"{n_indent}const bool narrow = limit_desktop_refresh_ && low_latency_active_ && average_bitrate_ > 0;"
+    )
+    updated = replace_exact_once(
+        updated,
+        narrow_pattern,
+        narrow_replacement,
+        description="keep BaseFrameQP closed-loop enabled across all desktop bitrates",
+        path=path,
+    )
 
-    # 10e: Clamp idle PTS gaps to 167 ms and pass explicit duration to VTCompressionSessionEncodeFrame,
-    #      while keeping real CapturedTimestamp() in FrameCallbackContext (no CBR static filler bloat).
+    # 10e: Clamp idle PTS gaps to 167 ms and preserve real CapturedTimestamp() + exact encoded_qp
+    #      (including IsDetailRepeat() refinement frames).
     pts_pattern = r"(?P<indent>[ \t]*)CMTime pts = CMTimeMake\(raw_frame\.CapturedTimestamp\(\), 1000000\);"
     pts_match = re.search(pts_pattern, updated)
     if not pts_match:
@@ -1494,7 +1317,7 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     pts_indent = pts_match.group("indent")
     pts_replacement = (
         f"{pts_indent}const int64_t capture_us = raw_frame.CapturedTimestamp();\n"
-        f"{pts_indent}const int64_t nominal_us = 1000000 / std::clamp({fps_field}, 1, 240);\n"
+        f"{pts_indent}const int64_t nominal_us = 1000000 / std::clamp(expected_fps_, 1, 240);\n"
         f"{pts_indent}int64_t delta_us = nominal_us;\n"
         f"{pts_indent}if (last_capture_us_ >= 0 && capture_us > last_capture_us_) {{\n"
         f"{pts_indent}  // Clamp multi-second static-desktop gaps to 167 ms so VideoToolbox's leaky bucket\n"
@@ -1514,6 +1337,34 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
+    # Capture the exact QP sent to VideoToolbox (accounts for IsDetailRepeat target - 2).
+    qp_opt_pattern = (
+        r"(?P<indent>[ \t]*)CFMutableDictionaryRef frame_options = nullptr;\n"
+        r"[ \t]*if \(force_keyframe \|\| frame_qp_option_\) \{\n"
+        r"(?P<mid>[\s\S]*?)"
+        r"(?P<qp_indent>[ \t]*)const int qp = raw_frame\.IsDetailRepeat\(\) \? std::max\(14, target - 2\) : target;"
+    )
+    qpo_match = re.search(qp_opt_pattern, updated)
+    if not qpo_match:
+        raise PatchError(f"[{path}] Could not locate VideoToolbox BaseFrameQP IsDetailRepeat qp calculation.")
+    qpo_indent = qpo_match.group("indent")
+    qp_indent = qpo_match.group("qp_indent")
+    qp_opt_replacement = (
+        f"{qpo_indent}int encoded_qp = 0;\n"
+        f"{qpo_indent}CFMutableDictionaryRef frame_options = nullptr;\n"
+        f"{qpo_indent}if (force_keyframe || frame_qp_option_) {{\n"
+        f"{qpo_match.group('mid')}"
+        f"{qp_indent}const int qp = raw_frame.IsDetailRepeat() ? std::max(14, target - 2) : target;\n"
+        f"{qp_indent}encoded_qp = qp;"
+    )
+    updated = replace_exact_once(
+        updated,
+        qp_opt_pattern,
+        qp_opt_replacement,
+        description="capture exact encoded_qp (including IsDetailRepeat offset) for callback feedback",
+        path=path,
+    )
+
     reg_call_pattern = (
         r"(?P<indent>[ \t]*)void\* frame_callback =\n"
         r"[ \t]*RegisterFrameCallback\(std::move\(on_encoded_image\)\);"
@@ -1522,44 +1373,33 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
     if not rcall_match:
         raise PatchError(f"[{path}] Could not locate RegisterFrameCallback call site.")
     rcall_indent = rcall_match.group("indent")
-    if has_base_frame_qp:
-        reg_call_replacement = (
-            f"{rcall_indent}void* frame_callback =\n"
-            f"{rcall_indent}    RegisterFrameCallback(std::move(on_encoded_image), capture_us,\n"
-            f"{rcall_indent}                          frame_qp_option_ ? frame_qp_ : 0);"
-        )
-    else:
-        reg_call_replacement = (
-            f"{rcall_indent}void* frame_callback =\n"
-            f"{rcall_indent}    RegisterFrameCallback(std::move(on_encoded_image), capture_us);"
-        )
+    reg_call_replacement = (
+        f"{rcall_indent}void* frame_callback =\n"
+        f"{rcall_indent}    RegisterFrameCallback(std::move(on_encoded_image), capture_us, encoded_qp);"
+    )
     updated = replace_exact_once(
         updated,
         reg_call_pattern,
         reg_call_replacement,
-        description="pass real capture_us and encoded_qp into RegisterFrameCallback",
+        description="pass real capture_us and exact encoded_qp into RegisterFrameCallback",
         path=path,
     )
 
-    encode_call_pattern = (
-        r"(?P<indent>[ \t]*)OSStatus status = VTCompressionSessionEncodeFrame\(\n"
-        r"[ \t]*session_, pixel_buffer, pts, kCMTimeInvalid, frame_options,\n"
-        r"[ \t]*frame_callback, nullptr\);"
+    duration_pattern = (
+        r"(?P<indent>[ \t]*)const CMTime duration = raw_frame\.IsDetailRepeat\(\) \? CMTimeMake\(1, 15\) : kCMTimeInvalid;"
     )
-    ec_match = re.search(encode_call_pattern, updated)
-    if not ec_match:
-        raise PatchError(f"[{path}] Could not locate VTCompressionSessionEncodeFrame call.")
-    ec_indent = ec_match.group("indent")
-    encode_call_replacement = (
-        f"{ec_indent}OSStatus status = VTCompressionSessionEncodeFrame(\n"
-        f"{ec_indent}    session_, pixel_buffer, pts, frame_duration, frame_options,\n"
-        f"{ec_indent}    frame_callback, nullptr);"
+    dur_match = re.search(duration_pattern, updated)
+    if not dur_match:
+        raise PatchError(f"[{path}] Could not locate VideoToolbox CMTime duration assignment.")
+    dur_indent = dur_match.group("indent")
+    duration_replacement = (
+        f"{dur_indent}const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : frame_duration;"
     )
     updated = replace_exact_once(
         updated,
-        encode_call_pattern,
-        encode_call_replacement,
-        description="pass explicit clamped frame_duration to VTCompressionSessionEncodeFrame",
+        duration_pattern,
+        duration_replacement,
+        description="pass clamped frame_duration for normal frames while preserving IsDetailRepeat 1/15s hint",
         path=path,
     )
 
@@ -1572,32 +1412,19 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         r"[ \t]*FrameCallbackContext context\{std::move\(callback\),\n"
         r"[ \t]*session_generation_\.load\(\)\};"
     )
-    if has_base_frame_qp:
-        reg_def_replacement = (
-            "void* VideoToolboxEncoder::Impl::RegisterFrameCallback(\n"
-            "    function<int(const EncodedFrame&)> callback,\n"
-            "    int64_t captured_timestamp,\n"
-            "    int encoded_qp) {\n"
-            "  if (!callback) {\n"
-            "    return nullptr;\n"
-            "  }\n\n"
-            "  FrameCallbackContext context{std::move(callback),\n"
-            "                               session_generation_.load(),\n"
-            "                               captured_timestamp,\n"
-            "                               encoded_qp};"
-        )
-    else:
-        reg_def_replacement = (
-            "void* VideoToolboxEncoder::Impl::RegisterFrameCallback(\n"
-            "    function<int(const EncodedFrame&)> callback,\n"
-            "    int64_t captured_timestamp) {\n"
-            "  if (!callback) {\n"
-            "    return nullptr;\n"
-            "  }\n\n"
-            "  FrameCallbackContext context{std::move(callback),\n"
-            "                               session_generation_.load(),\n"
-            "                               captured_timestamp};"
-        )
+    reg_def_replacement = (
+        "void* VideoToolboxEncoder::Impl::RegisterFrameCallback(\n"
+        "    function<int(const EncodedFrame&)> callback,\n"
+        "    int64_t captured_timestamp,\n"
+        "    int encoded_qp) {\n"
+        "  if (!callback) {\n"
+        "    return nullptr;\n"
+        "  }\n\n"
+        "  FrameCallbackContext context{std::move(callback),\n"
+        "                               session_generation_.load(),\n"
+        "                               captured_timestamp,\n"
+        "                               encoded_qp};"
+    )
     updated = replace_exact_once(
         updated,
         reg_def_pattern,
@@ -1606,31 +1433,30 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 10f: Floor SetInputFrameRate at min(30, max_fps_) (when present, i.e. 42714ba+).
-    if "int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate)" in updated:
-        vt_fps_pattern = (
-            r"int VideoToolboxEncoder::Impl::SetInputFrameRate\(int frame_rate\) \{\n"
-            r"[ \t]*lock_guard<mutex> guard\(lock_\);\n"
-            r"[ \t]*return SetExpectedFrameRateLocked\(std::min\(frame_rate, max_fps_\)\);\n"
-            r"\}"
-        )
-        vt_fps_replacement = (
-            "int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate) {\n"
-            "  lock_guard<mutex> guard(lock_);\n"
-            "  // Keep ExpectedFrameRate >= 30 fps (matching NVENC) so transient admission dips\n"
-            "  // never inflate per-frame VideoToolbox bit budgets when motion resumes.\n"
-            "  const int clamped_fps =\n"
-            "      std::min(max_fps_, std::max(std::min(30, max_fps_), frame_rate));\n"
-            "  return SetExpectedFrameRateLocked(clamped_fps);\n"
-            "}"
-        )
-        updated = replace_exact_once(
-            updated,
-            vt_fps_pattern,
-            vt_fps_replacement,
-            description="enforce 30fps minimum floor on VideoToolbox SetInputFrameRate",
-            path=path,
-        )
+    # 10f: Floor SetInputFrameRate at min(30, max_fps_).
+    vt_fps_pattern = (
+        r"int VideoToolboxEncoder::Impl::SetInputFrameRate\(int frame_rate\) \{\n"
+        r"[ \t]*lock_guard<mutex> guard\(lock_\);\n"
+        r"[ \t]*return SetExpectedFrameRateLocked\(std::min\(frame_rate, max_fps_\)\);\n"
+        r"\}"
+    )
+    vt_fps_replacement = (
+        "int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate) {\n"
+        "  lock_guard<mutex> guard(lock_);\n"
+        "  // Keep ExpectedFrameRate >= 30 fps (matching NVENC) so transient admission dips\n"
+        "  // never inflate per-frame VideoToolbox bit budgets when motion resumes.\n"
+        "  const int clamped_fps =\n"
+        "      std::min(max_fps_, std::max(std::min(30, max_fps_), frame_rate));\n"
+        "  return SetExpectedFrameRateLocked(clamped_fps);\n"
+        "}"
+    )
+    updated = replace_exact_once(
+        updated,
+        vt_fps_pattern,
+        vt_fps_replacement,
+        description="enforce 30fps minimum floor on VideoToolbox SetInputFrameRate",
+        path=path,
+    )
 
     # 10g: Restore exact real captured_timestamp onto EncodedFrame in HandleEncodedSampleBuffer.
     ts_restore_pattern = (
@@ -1651,61 +1477,55 @@ def patch_videotoolbox_encoder(src_dir: Path) -> Path:
 
     # 10h: Record leaky-bucket bytes (half-weighted for keyframes) and exact lock-free
     #      (encoded_qp, bytes) delta feedback for decoupled NextFrameQp control.
-    if has_base_frame_qp:
-        cb_bytes_pattern = (
-            r"(?P<indent>[ \t]*)if \(context\.callback &&\n"
-            r"[ \t]*context\.generation == session_generation_\.load\(\)\) \{"
-        )
-        cb_match = re.search(cb_bytes_pattern, updated)
-        if not cb_match:
-            raise PatchError(f"[{path}] Could not locate HandleEncodedSampleBuffer callback guard.")
-        cb_indent = cb_match.group("indent")
-        cb_bytes_replacement = (
-            f"{cb_indent}if (context.callback &&\n"
-            f"{cb_indent}    context.generation == session_generation_.load()) {{\n"
-            f"{cb_indent}  const uint64_t bucket_add =\n"
-            f"{cb_indent}      isKeyframe ? static_cast<uint64_t>(frame.Size()) / 2U\n"
-            f"{cb_indent}                 : static_cast<uint64_t>(frame.Size());\n"
-            f"{cb_indent}  window_encoded_bytes_.fetch_add(bucket_add, std::memory_order_relaxed);\n"
-            f"{cb_indent}  if (!isKeyframe && context.encoded_qp > 0) {{\n"
-            f"{cb_indent}    const uint64_t packed =\n"
-            f"{cb_indent}        (static_cast<uint64_t>(context.encoded_qp & 0xFF) << 48) |\n"
-            f"{cb_indent}        (static_cast<uint64_t>(frame.Size()) & 0x0000FFFFFFFFFFFFULL);\n"
-            f"{cb_indent}    last_delta_feedback_.store(packed, std::memory_order_relaxed);\n"
-            f"{cb_indent}  }}"
-        )
-        updated = replace_exact_once(
-            updated,
-            cb_bytes_pattern,
-            cb_bytes_replacement,
-            description="record leaky-bucket bytes and lock-free (encoded_qp, bytes) delta feedback",
-            path=path,
-        )
+    cb_bytes_pattern = (
+        r"(?P<indent>[ \t]*)if \(context\.callback &&\n"
+        r"[ \t]*context\.generation == session_generation_\.load\(\)\) \{"
+    )
+    cb_match = re.search(cb_bytes_pattern, updated)
+    if not cb_match:
+        raise PatchError(f"[{path}] Could not locate HandleEncodedSampleBuffer callback guard.")
+    cb_indent = cb_match.group("indent")
+    cb_bytes_replacement = (
+        f"{cb_indent}if (context.callback &&\n"
+        f"{cb_indent}    context.generation == session_generation_.load()) {{\n"
+        f"{cb_indent}  const uint64_t bucket_add =\n"
+        f"{cb_indent}      isKeyframe ? static_cast<uint64_t>(frame.Size()) / 2U\n"
+        f"{cb_indent}                 : static_cast<uint64_t>(frame.Size());\n"
+        f"{cb_indent}  window_encoded_bytes_.fetch_add(bucket_add, std::memory_order_relaxed);\n"
+        f"{cb_indent}  if (!isKeyframe && context.encoded_qp > 0) {{\n"
+        f"{cb_indent}    const uint64_t packed =\n"
+        f"{cb_indent}        (static_cast<uint64_t>(context.encoded_qp & 0xFF) << 48) |\n"
+        f"{cb_indent}        (static_cast<uint64_t>(frame.Size()) & 0x0000FFFFFFFFFFFFULL);\n"
+        f"{cb_indent}    last_delta_feedback_.store(packed, std::memory_order_relaxed);\n"
+        f"{cb_indent}  }}"
+    )
+    updated = replace_exact_once(
+        updated,
+        cb_bytes_pattern,
+        cb_bytes_replacement,
+        description="record leaky-bucket bytes and lock-free (encoded_qp, bytes) delta feedback",
+        path=path,
+    )
 
-    expected_vt = [
-        "int64_t captured_timestamp = 0;",
-        "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
-        "frame.SetCapturedTimestamp(context.captured_timestamp);",
-    ]
-    if has_base_frame_qp:
-        expected_vt.extend(
-            [
-                "#include <cmath>",
-                "int encoded_qp = 0;",
-                "VideoToolbox HEVC BaseFrameQP decoupled R-Q closed-loop enabled",
-                "last_delta_feedback_.store(packed, std::memory_order_relaxed);",
-                "bucket_penalty = std::min(3.5, 1.5 * std::log2(bucket_ratio / 2.0));",
-                "const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);",
-            ]
-        )
     assert_contains(
         updated,
-        expected_vt,
+        [
+            "#include <cmath>",
+            "int64_t captured_timestamp = 0;",
+            "int encoded_qp = 0;",
+            "delta_us = std::clamp<int64_t>(capture_us - last_capture_us_, 1000, 167000);",
+            "const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : frame_duration;",
+            "frame.SetCapturedTimestamp(context.captured_timestamp);",
+            "VideoToolbox HEVC BaseFrameQP decoupled R-Q closed-loop enabled",
+            "last_delta_feedback_.store(packed, std::memory_order_relaxed);",
+            "bucket_penalty = std::min(3.5, 1.5 * std::log2(bucket_ratio / 2.0));",
+            "const int floor = std::clamp(34 - int(2LL * average_bitrate_ / pixels), 28, 32);",
+        ],
         path=path,
         description="video_toolbox_encoder BaseFrameQP closed-loop, idle PTS clamp, and real timestamp restoration",
     )
     write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path} (fps_field={fps_field}, base_frame_qp={has_base_frame_qp})")
+    print(f"[OK] Patched {path}")
     return path
 
 
@@ -1731,7 +1551,7 @@ def print_git_diff(minirtc_dir: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Patch MiniRTC C++ sources for AMD AMF H.265 static screen clarity and native-resolution bitrate control."
+        description="Patch MiniRTC C++ sources for AMD AMF/WMF/NVENC/VideoToolbox quality and native-resolution bitrate control."
     )
     parser.add_argument(
         "minirtc_dir",
@@ -1763,7 +1583,7 @@ def main() -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    print("[SUCCESS] All MiniRTC AMD AMF/WMF & native-resolution bitrate patches applied and verified.")
+    print("[SUCCESS] All 10 MiniRTC patches applied and verified.")
     return 0
 
 

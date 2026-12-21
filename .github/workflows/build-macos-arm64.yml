@@ -3,45 +3,30 @@ name: Build CrossDesk macOS arm64 (Bitrate & Native-Res Fix)
 on:
   workflow_dispatch:
     inputs:
-      crossdesk_ref:
-        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
-        required: false
-        type: string
-        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
-      minirtc_ref:
-        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
-        required: false
-        type: string
-        default: "ba4208abda6dd286676116e4a03407be6508195f"
       publish_release:
         description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
         required: false
         type: boolean
         default: true
-      release_tag:
-        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
-        required: false
-        type: string
-        default: ""
   workflow_call:
     inputs:
       crossdesk_ref:
-        description: "Upstream kunkundi/crossdesk commit SHA, tag, or branch"
+        description: "Upstream kunkundi/crossdesk commit SHA (auto-resolved from latest release if blank)"
         required: false
         type: string
-        default: "e10806879d98e4dab6cf82ce910d45b57b2c1ab5"
+        default: ""
       minirtc_ref:
-        description: "Upstream kunkundi/minirtc commit SHA, tag, or branch"
+        description: "Upstream kunkundi/minirtc submodule commit SHA (auto-resolved if blank)"
         required: false
         type: string
-        default: "ba4208abda6dd286676116e4a03407be6508195f"
+        default: ""
       publish_release:
         description: "Publish macOS arm64 installer (.pkg) to GitHub Releases"
         required: false
         type: boolean
         default: true
       release_tag:
-        description: "Custom GitHub Release tag (leave blank for <VERSION_NUM>-amf-fix)"
+        description: "Custom GitHub Release tag (leave blank for <UPSTREAM_TAG>-amf-fix)"
         required: false
         type: string
         default: ""
@@ -60,9 +45,6 @@ jobs:
     runs-on: macos-26
     env:
       XMAKE_MIN_VERSION: "3.1.1"
-      CROSSDESK_REF: ${{ inputs.crossdesk_ref || 'e10806879d98e4dab6cf82ce910d45b57b2c1ab5' }}
-      MINIRTC_REF: ${{ inputs.minirtc_ref || 'ba4208abda6dd286676116e4a03407be6508195f' }}
-      UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
       MACOS_PKG: CrossDesk-macos-arm64-amf-fix.pkg
       RELEASE_DIR: release-assets
 
@@ -81,6 +63,48 @@ jobs:
 
       - name: Checkout patch repository
         uses: actions/checkout@v4
+
+      - name: Resolve latest upstream CrossDesk release and MiniRTC submodule
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_CROSSDESK_REF: ${{ inputs.crossdesk_ref || '' }}
+          INPUT_MINIRTC_REF: ${{ inputs.minirtc_ref || '' }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          set -euo pipefail
+          CROSSDESK_REF="$(echo "${INPUT_CROSSDESK_REF}" | xargs)"
+          MINIRTC_REF="$(echo "${INPUT_MINIRTC_REF}" | xargs)"
+          UPSTREAM_TAG="$(echo "${INPUT_UPSTREAM_TAG}" | xargs)"
+          RELEASE_TAG="$(echo "${INPUT_RELEASE_TAG}" | xargs)"
+
+          if [[ -z "${CROSSDESK_REF}" || -z "${MINIRTC_REF}" ]]; then
+            TMP_OUT="${RUNNER_TEMP}/resolved-upstream.env"
+            rm -f "${TMP_OUT}"
+            GITHUB_OUTPUT="${TMP_OUT}" python3 scripts/check_upstream_release.py --resolve-only
+            while IFS='=' read -r k v; do
+              case "$k" in
+                crossdesk_ref) [[ -z "${CROSSDESK_REF}" ]] && CROSSDESK_REF="$v" ;;
+                minirtc_ref)   [[ -z "${MINIRTC_REF}" ]] && MINIRTC_REF="$v" ;;
+                upstream_tag)  [[ -z "${UPSTREAM_TAG}" ]] && UPSTREAM_TAG="$v" ;;
+                release_tag)   [[ -z "${RELEASE_TAG}" ]] && RELEASE_TAG="$v" ;;
+              esac
+            done < "${TMP_OUT}"
+          fi
+
+          if [[ -z "${CROSSDESK_REF}" || -z "${MINIRTC_REF}" ]]; then
+            echo "Failed to resolve CROSSDESK_REF or MINIRTC_REF." >&2
+            exit 1
+          fi
+
+          echo "CROSSDESK_REF=${CROSSDESK_REF}" >> "$GITHUB_ENV"
+          echo "MINIRTC_REF=${MINIRTC_REF}" >> "$GITHUB_ENV"
+          echo "UPSTREAM_TAG=${UPSTREAM_TAG}" >> "$GITHUB_ENV"
+          echo "RESOLVED_RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "Resolved UPSTREAM_TAG  = ${UPSTREAM_TAG}"
+          echo "Resolved CROSSDESK_REF = ${CROSSDESK_REF}"
+          echo "Resolved MINIRTC_REF   = ${MINIRTC_REF}"
 
       - name: Setup Xmake
         uses: xmake-io/github-action-setup-xmake@v1
@@ -152,11 +176,9 @@ jobs:
 
       - name: Resolve CrossDesk version and Release tag
         shell: bash
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          UPSTREAM_TAG_TRIMMED="$(echo "${UPSTREAM_TAG}" | xargs)"
+          UPSTREAM_TAG_TRIMMED="$(echo "${UPSTREAM_TAG:-}" | xargs)"
           if [[ "${UPSTREAM_TAG_TRIMMED}" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[0-9]+)?-[0-9]{8}$ ]]; then
             VERSION_NUM="${UPSTREAM_TAG_TRIMMED}"
           else
@@ -173,9 +195,9 @@ jobs:
             VERSION_NUM="v${BASE_VERSION}-${BUILD_DATE}"
           fi
 
-          INPUT_TAG_TRIMMED="$(echo "${INPUT_RELEASE_TAG}" | xargs)"
-          if [[ -n "${INPUT_TAG_TRIMMED}" ]]; then
-            RELEASE_TAG="${INPUT_TAG_TRIMMED}"
+          RESOLVED_TAG_TRIMMED="$(echo "${RESOLVED_RELEASE_TAG:-}" | xargs)"
+          if [[ -n "${RESOLVED_TAG_TRIMMED}" ]]; then
+            RELEASE_TAG="${RESOLVED_TAG_TRIMMED}"
           else
             RELEASE_TAG="${VERSION_NUM}-amf-fix"
           fi
@@ -271,15 +293,15 @@ jobs:
             echo "- 升级后如录屏或辅助功能权限失效，请在「系统设置 → 隐私与安全性」中移除旧项并重新授权。"
             echo ""
             echo "### 上游源码基线"
-            if [[ -n "${UPSTREAM_TAG}" ]]; then
+            if [[ -n "${UPSTREAM_TAG:-}" ]]; then
               echo "- **上游 Release**：[\`${UPSTREAM_TAG}\`](https://github.com/kunkundi/crossdesk/releases/tag/${UPSTREAM_TAG})"
             fi
             echo "- **CrossDesk**：[\`${CROSSDESK_SHORT}\`](https://github.com/kunkundi/crossdesk/commit/${CROSSDESK_HEAD}) (\`${VERSION_NUM}\`)"
-            echo "- **MiniRTC**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
+            echo "- **MiniRTC（子模块锁定）**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
             echo ""
             echo "### 已生效的补丁（macOS）"
-            echo "- **全路径锁定原生分辨率并按画面质量控码率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\` / \`desktop_startup.h\` / \`ice_transport_controller.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；封堵冷启动像素封顶、IDR 字节预算降分辨及编码耗时/带宽逐级降分辨；由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节目标与上限码率。"
-            echo "- **抑制 VideoToolbox 滚屏码率冲高**（\`video_toolbox_encoder.mm\`）：对 Apple Silicon HEVC 桌面流全程启用 \`BaseFrameQP\` 逐帧漏桶 + 对数瞬跳闭环（每帧更新漏桶、\`6 * log2(ratio)\` 单帧瞬跳、紧急 QP 下限 \`42/47\`、静态 QP 下限 \`28~32\`，不开启会注入静止填充的严格 CBR），并将输入 PTS 静止跳变封顶为 \`167 ms\`、设置 \`SetInputFrameRate ≥ 30 fps\` 下限。"
+            echo "- **全路径锁定原生分辨率并按画面质量控码率**（\`video_bitrate.cpp\` / \`resolution_adapter.cpp\` / \`desktop_startup.h\` / \`ice_transport_controller.cpp\`）：60fps 线性基准上限 \`1080p=12M / 2K≈21.3M / 2880×1800=30M / 4K=48M\`；封堵冷启动像素封顶、IDR 字节预算降分辨及编码耗时/带宽逐级降分辨；由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节目标与上限码率。"
+            echo "- **抑制 VideoToolbox 滚屏码率冲高并消除起动模糊**（\`video_toolbox_encoder.mm\`）：对 Apple Silicon HEVC 桌面流全程启用解耦 \`(encoded_qp, bytes)\` R-Q 均衡 \`BaseFrameQP\` 闭环 + 有界比例漏桶（最高 \`+3.5 QP\`，不开启会注入静止填充的严格 CBR，消除起动 1–2s 过冲模糊，静态 \`floor = 28~32\`），并将输入 PTS 静止跳变封顶为 \`167 ms\`、设置 \`SetInputFrameRate ≥ 30 fps\` 下限。"
             echo "- **过滤 macOS 静态桌面空脏区重复帧**（\`screen_capturer_sck_impl.mm\`）：解析 \`SCStreamFrameInfoDirtyRects\` 并过滤空数组及 \`CGRectZero\`（\`CGRectIsEmpty\`）重复帧，真正无像素变化时交由 \`CheckCaptureHealth\` 1 fps 保活定时器接管（若本机存在状态栏/后台小图标持续重绘，则按实测脏区频率正常推送）。"
             echo ""
             echo "### SHA-256 校验值"

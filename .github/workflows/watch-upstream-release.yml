@@ -35,7 +35,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check latest upstream desktop release and MiniRTC HEAD
+      - name: Check latest upstream desktop release and pinned MiniRTC submodule
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -76,7 +76,7 @@ jobs:
       upstream_tag: ${{ needs.check-upstream.outputs.upstream_tag }}
 
   publish-release:
-    name: Publish Release (${{ needs.check-upstream.outputs.release_tag }})
+    name: Record Baseline, Tag & Publish (${{ needs.check-upstream.outputs.release_tag }})
     needs: [check-upstream, build-windows-x64, build-macos-arm64]
     if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
     runs-on: ubuntu-latest
@@ -93,6 +93,12 @@ jobs:
       MACOS_PKG: CrossDesk-macos-arm64-amf-fix.pkg
 
     steps:
+      - name: Checkout repository on default branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Download Windows x64 artifact
         uses: actions/download-artifact@v4
         with:
@@ -104,6 +110,46 @@ jobs:
         with:
           name: CrossDesk-macos-arm64-amf-fix
           path: downloaded/macos
+
+      - name: Record verified upstream baseline commit and push adapted tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 scripts/update_baseline.py \
+            --upstream-tag "${UPSTREAM_TAG}" \
+            --crossdesk-ref "${CROSSDESK_HEAD}" \
+            --minirtc-ref "${MINIRTC_HEAD}" \
+            --release-tag "${RELEASE_TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          DEFAULT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          if [[ "${DEFAULT_BRANCH}" == "HEAD" ]]; then
+            echo "Checkout is in detached HEAD state; cannot push baseline commit." >&2
+            exit 1
+          fi
+
+          if [[ -n "$(git status --porcelain -- upstream-baseline.json HANDOFF.md README.md)" ]]; then
+            git add upstream-baseline.json HANDOFF.md README.md
+            git commit -m "chore: record verified baseline for ${UPSTREAM_TAG} [skip ci]"
+            git pull --rebase origin "${DEFAULT_BRANCH}"
+            git push origin "HEAD:${DEFAULT_BRANCH}"
+          else
+            echo "Baseline files already match ${UPSTREAM_TAG}; skipping redundant commit."
+          fi
+
+          ADAPTED_SHA="$(git rev-parse HEAD)"
+          CROSSDESK_SHORT="${CROSSDESK_HEAD:0:12}"
+          MINIRTC_SHORT="${MINIRTC_HEAD:0:12}"
+
+          git tag -fa "${RELEASE_TAG}" "${ADAPTED_SHA}" \
+            -m "Verified CrossDesk ${UPSTREAM_TAG} (crossdesk=${CROSSDESK_SHORT}, minirtc=${MINIRTC_SHORT})"
+          git push --force origin "refs/tags/${RELEASE_TAG}"
+
+          echo "ADAPTED_SHA=${ADAPTED_SHA}" >> "$GITHUB_ENV"
+          echo "Recorded baseline & tagged ${RELEASE_TAG} at ${ADAPTED_SHA}"
 
       - name: Assemble release assets, SHA256SUMS.txt, and release notes
         shell: bash
@@ -145,15 +191,15 @@ jobs:
             echo "### 上游源码基线"
             echo "- **上游 Release**：[\`${UPSTREAM_TAG}\`](https://github.com/kunkundi/crossdesk/releases/tag/${UPSTREAM_TAG})"
             echo "- **CrossDesk**：[\`${CROSSDESK_SHORT}\`](https://github.com/kunkundi/crossdesk/commit/${CROSSDESK_HEAD})"
-            echo "- **MiniRTC**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
+            echo "- **MiniRTC（子模块锁定）**：[\`${MINIRTC_SHORT}\`](https://github.com/kunkundi/minirtc/commit/${MINIRTC_HEAD})"
             echo "- **AMD AMF SDK**（Windows x64）：v1.4.35 (\`ba07d1b3c7c7\`)"
             echo ""
-            echo "### 已应用的 MiniRTC 补丁"
+            echo "### 已应用的 MiniRTC / CrossDesk 补丁"
             echo "1. **阻止桌面静止 1 秒后回退 WMF**（Windows / \`windows_capture_encoder.cpp\`）：\`ScreenContent\` 或原生 AMD AMF 模式下保持零拷贝 AMF 编码器。"
             echo "2. **修复兜底 WMF \`AMDh265Encoder\` 画质与低码率锁死**（Windows / \`wmf_video_encoder.cpp\`）：\`QualityVsSpeed\` 提高至 \`60\`（保留 Intel Quick Sync 策略）；不支持动态修改码率时设置 \`6 Mbps\` 初始保底。"
             echo "3. **优化原生 AMD AMF HEVC 静态画质、码率硬上限与防静止脉冲**（Windows / \`amf_video_encoder.cpp\` + \`encoder_input_timing.h\`）：\`LATENCY_CONSTRAINED_VBR\` + \`1.05x\` 峰值 + \`~200ms VBV\` + 动态 \`MAX_AU_SIZE\` + \`ENFORCE_HRD=true\`，关闭 \`VBAQ\`，动态 \`MAX_QP_I/P\`（\`32/35\`、\`34/40\`、\`36/45\`），补齐 \`PrefersAdmissionFrameRate()\` + \`≥30 fps\` 下限并将静止 PTS 跳变封顶为 \`167 ms\`。"
-            echo "4. **补齐 Windows NVIDIA NVENC AV1 与 macOS 防冲高/静态过滤**（\`nvidia_video_encoder.cpp\` + \`video_toolbox_encoder.mm\` + macOS \`screen_capturer_sck_impl.mm\`）：NVENC AV1 桌面模式接入 \`167 ms VBV\` 与 \`≥30 fps\` 帧率下限；macOS VideoToolbox 全程启用 \`BaseFrameQP\` 逐帧漏桶 + \`6 * log2(ratio)\` 对数瞬跳闭环（QP 下限 \`28~32\`、保持零静止填充）+ \`167 ms\` PTS 跳变封顶，并过滤 \`ScreenCaptureKit\` 空/\`CGRectZero\` 脏区重复帧。"
-            echo "5. **全路径锁定原生分辨率并按画面质量控码率**（Windows & macOS / \`video_bitrate.cpp\` + \`resolution_adapter.cpp\` + \`desktop_startup.h\` + \`ice_transport_controller.cpp\`）：60fps 基准上限 \`720p=6M / 1080p=12M / 2K=24M / 4K=48M\`；封堵冷启动、IDR 字节预算、编码耗时及带宽逐级降分辨率路径，由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节码率。"
+            echo "4. **补齐 Windows NVIDIA NVENC AV1 与 macOS 防冲高/防起动模糊/静态过滤**（\`nvidia_video_encoder.cpp\` + \`video_toolbox_encoder.mm\` + macOS \`screen_capturer_sck_impl.mm\`）：NVENC AV1 桌面模式接入桌面 VBV 与帧率下限；macOS VideoToolbox 全程启用解耦 \`(encoded_qp, bytes)\` R-Q 均衡 \`BaseFrameQP\` 闭环 + 有界比例漏桶（最高 \`+3.5 QP\`，消除起动 1–2s 模糊与零静止填充）+ \`167 ms\` PTS 跳变封顶，并过滤 \`ScreenCaptureKit\` 空/\`CGRectZero\` 脏区重复帧。"
+            echo "5. **全路径锁定原生分辨率并按画面质量控码率**（Windows & macOS / \`video_bitrate.cpp\` + \`resolution_adapter.cpp\` + \`desktop_startup.h\` + \`ice_transport_controller.cpp\`）：60fps 线性基准上限 \`1080p=12M / 2K≈21.3M / 2880×1800=30M / 4K=48M\`；封堵冷启动、IDR 字节预算、编码耗时及带宽逐级降分辨率路径，由「画面质量」直接按 \`高 1.00x / 中 0.55x / 低 0.30x\` 调节码率。"
             echo ""
             echo "### SHA-256 校验值"
             echo '```text'
@@ -165,7 +211,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ env.ADAPTED_SHA }}
           name: CrossDesk ${{ env.UPSTREAM_TAG }} (AMF & Bitrate Fix)
           body_path: ${{ runner.temp }}/release-notes.md
           files: release-assets/*
