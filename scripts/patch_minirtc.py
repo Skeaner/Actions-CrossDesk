@@ -469,32 +469,30 @@ def patch_amf_video_encoder(src_dir: Path) -> Path:
 
 
 def patch_video_bitrate_tiers(src_dir: Path) -> Path:
-    """Patch 4: Set 1080p=12M / 4K=48M linear area bitrate model and preserve native resolution across quality levels."""
+    """Patch 4: Set 720p/1080p/2K/4K bitrate caps to 6/12/24/48 Mbps and preserve native resolution across quality levels."""
     path = src_dir / "media/resolution_adapter/video_bitrate.cpp"
     text, eol = read_text_preserve_eol(path)
 
-    # 4a: Adjust analytic 60 fps bitrate envelope to 1080p=9.6/12M, 2K~17.1/21.3M,
-    #     2880x1800=24/30M, 4K=38.4/48M (linear area scaling, exact inverse in ScreenPixelsAt60).
-    model_pattern = (
-        r"constexpr int kReferencePixels = 1920 \* 1080;\n"
-        r"constexpr double kRecommendedBps = 17'000'000;\n"
-        r"constexpr double kMaximumBps = 20'000'000;\n"
-        r"constexpr double kRecommendedDiscount = 0\.12;\n"
-        r"constexpr double kMaximumDiscount = 1\.0 / 12;"
+    # 4a: Update 720p / 1080p / 2K / 4K @ 60fps tiers to 4.8/6, 9.6/12, 19.2/24, 38.4/48 Mbps.
+    tiers_pattern = (
+        r"(?P<indent>[ \t]*)\{1280, 720, 8000, 10000\},[ \t]*\{1920, 1080, 17000, 20000\},\n"
+        r"[ \t]*\{2560, 1440, 34000, 40000\},[ \t]*\{3840, 2160, 50000, 64000\},"
     )
-    model_replacement = (
-        "constexpr int kReferencePixels = 1920 * 1080;\n"
-        "// Linear 60 fps screen bitrate envelope: 1080p=9.6/12M, 2K=17.1/21.3M, 2880x1800=24/30M, 4K=38.4/48M.\n"
-        "constexpr double kRecommendedBps = 9'600'000;\n"
-        "constexpr double kMaximumBps = 12'000'000;\n"
-        "constexpr double kRecommendedDiscount = 0.0;\n"
-        "constexpr double kMaximumDiscount = 0.0;"
+    tiers_match = re.search(tiers_pattern, text)
+    if not tiers_match:
+        raise PatchError(
+            f"[{path}] Could not locate 720p/1080p/2K/4K screen bitrate tier entries."
+        )
+    indent = tiers_match.group("indent")
+    tiers_replacement = (
+        f"{indent}{{1280, 720, 4800, 6000}},    {{1920, 1080, 9600, 12000}},\n"
+        f"{indent}{{2560, 1440, 19200, 24000}}, {{3840, 2160, 38400, 48000}},"
     )
     updated = replace_exact_once(
         text,
-        model_pattern,
-        model_replacement,
-        description="adjust 60fps screen bitrate envelope to 1080p=12M / 4K=48M",
+        tiers_pattern,
+        tiers_replacement,
+        description="adjust 720p/1080p/2K/4K bitrate tiers to 6/12/24/48 Mbps ceilings",
         path=path,
     )
 
@@ -527,14 +525,14 @@ def patch_video_bitrate_tiers(src_dir: Path) -> Path:
     assert_contains(
         updated,
         [
-            "constexpr double kRecommendedBps = 9'600'000;",
-            "constexpr double kMaximumBps = 12'000'000;",
-            "constexpr double kRecommendedDiscount = 0.0;",
-            "constexpr double kMaximumDiscount = 0.0;",
+            "{1280, 720, 4800, 6000}",
+            "{1920, 1080, 9600, 12000}",
+            "{2560, 1440, 19200, 24000}",
+            "{3840, 2160, 38400, 48000}",
             "return kMaxVideoPixels;",
         ],
         path=path,
-        description="video_bitrate 12M/48M envelope and MaxPixels native resolution lock",
+        description="video_bitrate 6/12/24/48M tiers and MaxPixels native resolution lock",
     )
     write_text_preserve_eol(path, updated, eol)
     print(f"[OK] Patched {path}")
@@ -595,31 +593,67 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5c: Scale ScreenContent base_rate in FrameRateForBudget so fps adaptation matches quality cap.
-    fps_base_pattern = (
-        r"(?P<indent>[ \t]*)const double base_rate = screen \? video_bitrate::ScreenRateAt60\(pixels\)\n"
-        r"[ \t]*: video_bitrate::RealtimeRate\(pixels\);"
+    # 5c: Scale ScreenMotionBudget proportionally so frame-rate adaptation stays aligned with quality caps.
+    motion_budget_pattern = (
+        r"int ResolutionAdapter::ScreenMotionBudget\(double recommended_kbps_60, int pixels,\n"
+        r"[ \t]*int fps\) const \{\n"
+        r"[ \t]*if \(IsHighDetailBalancedHevc\(\)\) \{\n"
+        r"[ \t]*const double motion = std::sqrt\(std::max\(60, fps\) / 60\.0\);\n"
+        r"[ \t]*return static_cast<int>\(pixels \* 0\.025 \* std::min\(fps, 30\) \* motion\);\n"
+        r"[ \t]*\}\n"
+        r"[ \t]*const double weight =\n"
+        r"[ \t]*video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced\n"
+        r"[ \t]*\? 0\.8 : 1\.0;\n"
+        r"[ \t]*return static_cast<int>\(std::lround\(\n?"
+        r"[ \t]*recommended_kbps_60 \* video_bitrate::ScreenScale\(fps\) \* weight\)\);\n"
+        r"\}"
     )
-    fb_match = re.search(fps_base_pattern, updated)
-    if not fb_match:
-        raise PatchError(
-            f"[{path}] Could not locate ScreenContent base_rate in FrameRateForBudget."
-        )
-    fb_indent = fb_match.group("indent")
-    fps_base_replacement = (
-        f"{fb_indent}const double base_rate =\n"
-        f"{fb_indent}    screen ? video_bitrate::ScreenRateAt60(pixels) * ScreenQualityBitrateScale(video_quality_)\n"
-        f"{fb_indent}           : video_bitrate::RealtimeRate(pixels);"
+    motion_budget_replacement = (
+        "int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels,\n"
+        "                                          int fps) const {\n"
+        "  const double rate_scale = ScreenQualityBitrateScale(video_quality_);\n"
+        "  if (IsHighDetailBalancedHevc()) {\n"
+        "    const double motion = std::sqrt(std::max(60, fps) / 60.0);\n"
+        "    return static_cast<int>(\n"
+        "        std::lround(pixels * 0.025 * std::min(fps, 30) * motion * rate_scale));\n"
+        "  }\n"
+        "  return static_cast<int>(std::lround(\n"
+        "      recommended_kbps_60 * video_bitrate::ScreenScale(fps) * rate_scale));\n"
+        "}"
     )
     updated = replace_exact_once(
         updated,
-        fps_base_pattern,
-        fps_base_replacement,
-        description="scale FrameRateForBudget ScreenContent base_rate by video quality",
+        motion_budget_pattern,
+        motion_budget_replacement,
+        description="scale ScreenMotionBudget by video quality",
         path=path,
     )
 
-    # 5d: Do not force 720p cold-start downscale for ScreenContent in GetStartupResolution.
+    # 5d: Scale maximum bitrate in GetBitrateLimits for ScreenContent.
+    limits_max_pattern = (
+        r"(?P<indent>[ \t]*)required = ScreenMotionBudget\(tier\.recommended_kbps_60, pixels, fps\);\n"
+        r"[ \t]*maximum = static_cast<int>\(std::lround\(tier\.maximum_kbps_60 \* scale\)\);"
+    )
+    lm_match = re.search(limits_max_pattern, updated)
+    if not lm_match:
+        raise PatchError(
+            f"[{path}] Could not locate ScreenContent maximum bitrate calculation in GetBitrateLimits."
+        )
+    lm_indent = lm_match.group("indent")
+    limits_max_replacement = (
+        f"{lm_indent}required = ScreenMotionBudget(tier.recommended_kbps_60, pixels, fps);\n"
+        f"{lm_indent}maximum = static_cast<int>(std::lround(\n"
+        f"{lm_indent}    tier.maximum_kbps_60 * scale * ScreenQualityBitrateScale(video_quality_)));"
+    )
+    updated = replace_exact_once(
+        updated,
+        limits_max_pattern,
+        limits_max_replacement,
+        description="scale GetBitrateLimits maximum bitrate by video quality",
+        path=path,
+    )
+
+    # 5e: Do not force 720p cold-start downscale for ScreenContent in GetStartupResolution.
     startup_pattern = (
         r"(?P<indent>[ \t]*)const int max_pixels = static_cast<int>\(std::min<int64_t>\(\n"
         r"[ \t]*source_pixels, std::min\(1280 \* 720, GetMaxPixelsForQuality\(\)\)\)\);"
@@ -646,7 +680,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5e: Keep native resolution across all degradation preferences for ScreenContent in GetResolution.
+    # 5f: Keep native resolution across all degradation preferences for ScreenContent in GetResolution.
     get_res_pattern = (
         r"(?P<indent>[ \t]*)int64_t estimated_pixels = max_pixels;\n"
         r"[ \t]*if \(video_degradation_preference_ != MiniRtcVideoDegradationPreferenceMaintainResolution\) \{\n"
@@ -683,13 +717,13 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         path=path,
     )
 
-    # 5f: Block encode-time & bandwidth step-down resolution downgrades in GetNextLowerResolution.
+    # 5g: Block encode-time & bandwidth step-down resolution downgrades in GetNextLowerResolution.
     next_lower_pattern = (
         r"std::pair<int, int> ResolutionAdapter::GetNextLowerResolution\(int current_w,\n"
         r"[ \t]*int current_h,\n"
         r"[ \t]*int source_w,\n"
         r"[ \t]*int source_h\) \{\n"
-        r"[ \t]*if \(current_w <= 0 \|\| current_h <= 0 \|\| source_w <= 0 \|\| source_h <= 0\) \{"
+        r"[ \t]*auto limits = GetBitrateLimits\(\);"
     )
     next_lower_replacement = (
         "std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,\n"
@@ -699,7 +733,7 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         "  if (video_content_type_ == MiniRtcVideoContentTypeScreenContent) {\n"
         "    return {-1, -1};\n"
         "  }\n"
-        "  if (current_w <= 0 || current_h <= 0 || source_w <= 0 || source_h <= 0) {"
+        "  auto limits = GetBitrateLimits();"
     )
     updated = replace_exact_once(
         updated,
@@ -713,7 +747,6 @@ def patch_resolution_adapter(src_dir: Path) -> Path:
         updated,
         [
             "ScreenQualityBitrateScale(MiniRtcVideoQuality quality)",
-            "video_bitrate::ScreenRateAt60(pixels) * ScreenQualityBitrateScale(video_quality_)",
             "Preserve native desktop resolution across all degradation preferences",
             "if (video_content_type_ == MiniRtcVideoContentTypeScreenContent) {\n    return {-1, -1};",
         ],
@@ -731,36 +764,36 @@ def patch_desktop_startup(src_dir: Path) -> Path:
     text, eol = read_text_preserve_eol(path)
 
     pattern = (
-        r"(?P<indent>[ \t]*)static Limit InitialLimit\(bool relay, int64_t bps, int64_t rtt_ms\) \{\n"
+        r"(?P<indent>[ \t]*)static int InitialPixelLimit\(bool relay, int64_t bps, int64_t rtt_ms\) \{\n"
         r"(?:.*?\n)*?"
-        r"[ \t]*return \{\};\n"
+        r"[ \t]*return 0;\n"
         r"[ \t]*\}"
     )
     match = re.search(pattern, text)
     if not match:
         raise PatchError(
-            f"[{path}] Could not locate DesktopStartup::InitialLimit method."
+            f"[{path}] Could not locate DesktopStartup::InitialPixelLimit method."
         )
     indent = match.group("indent")
     replacement = (
-        f"{indent}static Limit InitialLimit(bool relay, int64_t bps, int64_t rtt_ms) {{\n"
+        f"{indent}static int InitialPixelLimit(bool relay, int64_t bps, int64_t rtt_ms) {{\n"
         f"{indent}  // Preserve native desktop resolution on startup even at 300 kbps / relay / high RTT.\n"
         f"{indent}  (void)relay;\n"
         f"{indent}  (void)bps;\n"
         f"{indent}  (void)rtt_ms;\n"
-        f"{indent}  return {{}};\n"
+        f"{indent}  return 0;\n"
         f"{indent}}}"
     )
     updated = replace_exact_once(
         text,
         pattern,
         replacement,
-        description="disable DesktopStartup::InitialLimit pixel cap",
+        description="disable DesktopStartup::InitialPixelLimit pixel cap",
         path=path,
     )
 
     stepdown_pattern = (
-        r"(?P<indent>[ \t]*)void StepDown\(Limit current\) \{\n"
+        r"(?P<indent>[ \t]*)void StepDown\(int current_limit\) \{\n"
         r"(?:.*?\n)*?"
         r"[ \t]*retry = false;\n"
         r"[ \t]*\}"
@@ -772,9 +805,9 @@ def patch_desktop_startup(src_dir: Path) -> Path:
         )
     sd_indent = sd_match.group("indent")
     stepdown_replacement = (
-        f"{sd_indent}void StepDown(Limit current) {{\n"
+        f"{sd_indent}void StepDown(int current_limit) {{\n"
         f"{sd_indent}  // Preserve native desktop resolution across startup retries.\n"
-        f"{sd_indent}  (void)current;\n"
+        f"{sd_indent}  (void)current_limit;\n"
         f"{sd_indent}  ++retries;\n"
         f"{sd_indent}  retry = false;\n"
         f"{sd_indent}}}"
@@ -792,7 +825,7 @@ def patch_desktop_startup(src_dir: Path) -> Path:
             "Preserve native desktop resolution on startup",
             "Preserve native desktop resolution across startup retries",
             "(void)relay;",
-            "(void)current;",
+            "(void)current_limit;",
         ],
         path=path,
         description="desktop_startup native resolution lock",
@@ -803,20 +836,20 @@ def patch_desktop_startup(src_dir: Path) -> Path:
 
 
 def patch_ice_transport_controller(src_dir: Path) -> Path:
-    """Patch 7: Disable keyframe byte-budget resolution downscaling in Balanced mode."""
+    """Patch 7: Disable Balanced desktop resolution downscaling paths in IceTransportController."""
     path = src_dir / "transport/ice_transport_controller.cpp"
     text, eol = read_text_preserve_eol(path)
 
     pattern = (
-        r"bool UsesKeyframeSizeBudget\(const MediaCodecConfig& config\) \{\n"
+        r"bool AdaptsDesktopResolution\(const MediaCodecConfig& config\) \{\n"
         r"[ \t]*return config\.video_content_type == MiniRtcVideoContentTypeScreenContent &&\n"
         r"[ \t]*config\.video_degradation_preference !=\n"
         r"[ \t]*MiniRtcVideoDegradationPreferenceMaintainResolution;\n"
         r"\}"
     )
     replacement = (
-        "bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {\n"
-        "  // Never shrink desktop resolution when a native 2K/4K IDR exceeds a small byte budget.\n"
+        "bool AdaptsDesktopResolution(const MediaCodecConfig& config) {\n"
+        "  // Never shrink desktop resolution across refresh, startup, or oversized-IDR paths.\n"
         "  (void)config;\n"
         "  return false;\n"
         "}"
@@ -825,14 +858,14 @@ def patch_ice_transport_controller(src_dir: Path) -> Path:
         text,
         pattern,
         replacement,
-        description="disable keyframe size-budget resolution downscaling",
+        description="disable Balanced desktop resolution adaptation in IceTransportController",
         path=path,
     )
     assert_contains(
         updated,
-        ["Never shrink desktop resolution when a native 2K/4K IDR exceeds a small byte budget", "return false;"],
+        ["Never shrink desktop resolution across refresh, startup, or oversized-IDR paths", "return false;"],
         path=path,
-        description="ice_transport_controller UsesKeyframeSizeBudget disable",
+        description="ice_transport_controller AdaptsDesktopResolution disable",
     )
     write_text_preserve_eol(path, updated, eol)
     print(f"[OK] Patched {path}")
@@ -883,125 +916,8 @@ def patch_encoder_sample_clock(src_dir: Path) -> Path:
     return path
 
 
-def patch_nvidia_video_encoder(src_dir: Path) -> Path:
-    """Patch 9: Extend desktop VBV + PrefersAdmissionFrameRate + SetInputFrameRate to NVENC AV1 ScreenContent."""
-    path = src_dir / "media/video/encode/nvcodec/nvidia_video_encoder.cpp"
-    text, eol = read_text_preserve_eol(path)
-
-    # 9a: Apply ConfigureDesktopBuffer to all ScreenContent codecs (including AV1) in InitBackend,
-    #     while keeping H.264/H.265 0..51 maxQP strictly gated by UsesDesktopFrameBudget().
-    init_buf_pattern = (
-        r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
-        r"(?P<body>(?:[ \t]*//.*\n)*"
-        r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpIntra = codec_ == VideoCodecType::H264 \? 44 : 45;\n"
-        r"[ \t]*encodeConfig\.rcParams\.maxQP\.qpInterP = max_delta_qp_;\n"
-        r"[ \t]*ConfigureDesktopBuffer\(encodeConfig\.rcParams, balanced_hevc, max_fps_\);\n"
-        r"(?:.*?\n)*?"
-        r"#endif\n)"
-        r"(?P=indent)\}"
-    )
-    ib_match = re.search(init_buf_pattern, text)
-    if not ib_match:
-        raise PatchError(
-            f"[{path}] Could not locate InitBackend UsesDesktopFrameBudget / ConfigureDesktopBuffer block."
-        )
-    indent = ib_match.group("indent")
-    init_buf_replacement = (
-        f"{indent}if (UsesDesktopFrameBudget()) {{\n"
-        f"{ib_match.group('body')}"
-        f"{indent}}} else if (desktop) {{\n"
-        f"{indent}  // Also bound NVENC AV1 desktop VBV without touching AV1's 0..255 QP range.\n"
-        f"{indent}  ConfigureDesktopBuffer(encodeConfig.rcParams, false, max_fps_);\n"
-        f"{indent}}}"
-    )
-    updated = replace_exact_once(
-        text,
-        init_buf_pattern,
-        init_buf_replacement,
-        description="apply desktop VBV buffer to NVENC AV1 ScreenContent in InitBackend",
-        path=path,
-    )
-
-    # 9b: Apply ConfigureDesktopBuffer to all ScreenContent codecs in ReconfigureRate.
-    reconfig_pattern = (
-        r"(?P<indent>[ \t]*)if \(UsesDesktopFrameBudget\(\)\) \{\n"
-        r"[ \t]*encode_config\.rcParams\.maxQP\.qpInterP = max_delta_qp;\n"
-        r"[ \t]*ConfigureDesktopBuffer\(encode_config\.rcParams, UsesBalancedDesktopHevc\(\), fps\);\n"
-        r"[ \t]*\}"
-    )
-    rc_match = re.search(reconfig_pattern, updated)
-    if not rc_match:
-        raise PatchError(
-            f"[{path}] Could not locate ReconfigureRate UsesDesktopFrameBudget block."
-        )
-    rc_indent = rc_match.group("indent")
-    reconfig_replacement = (
-        f"{rc_indent}if (UsesDesktopFrameBudget()) {{\n"
-        f"{rc_indent}  encode_config.rcParams.maxQP.qpInterP = max_delta_qp;\n"
-        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams, UsesBalancedDesktopHevc(), fps);\n"
-        f"{rc_indent}}} else if (initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {{\n"
-        f"{rc_indent}  ConfigureDesktopBuffer(encode_config.rcParams, false, fps);\n"
-        f"{rc_indent}}}"
-    )
-    updated = replace_exact_once(
-        updated,
-        reconfig_pattern,
-        reconfig_replacement,
-        description="apply desktop VBV buffer to NVENC AV1 ScreenContent in ReconfigureRate",
-        path=path,
-    )
-
-    # 9c: Extend SupportsInputFrameRateUpdates / PrefersAdmissionFrameRate / SetInputFrameRate
-    #     to all ScreenContent codecs (including AV1).
-    fps_methods_pattern = (
-        r"bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates\(\) const \{\n"
-        r"[ \t]*return fallback_ \? fallback_->SupportsInputFrameRateUpdates\(\) : UsesDesktopFrameBudget\(\);\n"
-        r"\}\n\n"
-        r"bool NvidiaVideoEncoder::PrefersAdmissionFrameRate\(\) const \{\n"
-        r"[ \t]*return fallback_ \? fallback_->PrefersAdmissionFrameRate\(\) : UsesDesktopFrameBudget\(\);\n"
-        r"\}\n\n"
-        r"int NvidiaVideoEncoder::SetInputFrameRate\(int fps\) \{\n"
-        r"[ \t]*if \(fallback_\) return fallback_->SetInputFrameRate\(fps\);\n"
-        r"[ \t]*if \(!encoder_ \|\| !UsesDesktopFrameBudget\(\) \|\| fps <= 0\) return -1;"
-    )
-    fps_methods_replacement = (
-        "bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {\n"
-        "  return fallback_ ? fallback_->SupportsInputFrameRateUpdates()\n"
-        "                   : initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
-        "}\n\n"
-        "bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {\n"
-        "  return fallback_ ? fallback_->PrefersAdmissionFrameRate()\n"
-        "                   : initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;\n"
-        "}\n\n"
-        "int NvidiaVideoEncoder::SetInputFrameRate(int fps) {\n"
-        "  if (fallback_) return fallback_->SetInputFrameRate(fps);\n"
-        "  if (!encoder_ || initial_config_.video_content_type != MiniRtcVideoContentTypeScreenContent || fps <= 0) return -1;"
-    )
-    updated = replace_exact_once(
-        updated,
-        fps_methods_pattern,
-        fps_methods_replacement,
-        description="enable PrefersAdmissionFrameRate and input fps updates for all NVENC ScreenContent codecs including AV1",
-        path=path,
-    )
-
-    assert_contains(
-        updated,
-        [
-            "Also bound NVENC AV1 desktop VBV without touching AV1's 0..255 QP range.",
-            "ConfigureDesktopBuffer(encode_config.rcParams, false, fps);",
-            "initial_config_.video_content_type != MiniRtcVideoContentTypeScreenContent",
-        ],
-        path=path,
-        description="nvidia_video_encoder AV1 desktop VBV and admission FPS",
-    )
-    write_text_preserve_eol(path, updated, eol)
-    print(f"[OK] Patched {path}")
-    return path
-
-
 def patch_videotoolbox_encoder(src_dir: Path) -> Path:
-    """Patch 10: Enable decoupled R-Q BaseFrameQP closed-loop control, clamp idle PTS gaps (<=167 ms), and floor SetInputFrameRate (>=30) on macOS."""
+    """Patch 9: Enable decoupled R-Q BaseFrameQP closed-loop control, clamp idle PTS gaps (<=167 ms), and floor SetInputFrameRate (>=30) on macOS."""
     path = src_dir / "media/video/encode/video_toolbox/video_toolbox_encoder.mm"
     text, eol = read_text_preserve_eol(path)
 
@@ -1576,14 +1492,13 @@ def main() -> int:
         patch_desktop_startup(src_dir)
         patch_ice_transport_controller(src_dir)
         patch_encoder_sample_clock(src_dir)
-        patch_nvidia_video_encoder(src_dir)
         patch_videotoolbox_encoder(src_dir)
         print_git_diff(minirtc_dir)
     except PatchError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    print("[SUCCESS] All 10 MiniRTC patches applied and verified.")
+    print("[SUCCESS] All 9 MiniRTC patches applied and verified.")
     return 0
 
 

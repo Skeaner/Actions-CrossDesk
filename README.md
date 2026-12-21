@@ -26,7 +26,7 @@
 
 ## 补丁说明（`scripts/patch_minirtc.py`）
 
-构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 10 个核心文件执行精确锚点替换并打印 `git diff`（仅精准适配当前最新上游子模块版本，历史适配版本由本仓库 Git Tag 固化；若任意锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
+构建过程中脚本会对 `crossdesk/deps/submodules/minirtc/src` 下 9 个核心文件执行精确锚点替换并打印 `git diff`（仅精准适配当前最新上游子模块版本，历史适配版本由本仓库 Git Tag 固化；若任意锚点未匹配或修改校验失败会立即以非零状态退出，避免静默跳过）：
 
 1. **阻止桌面静止 1 秒后回退到 WMF 编码器**（`media/video/encode/wmf/windows_capture_encoder.cpp`）
    - 在 `ScreenContent` 或原生 AMD AMF 模式下跳过 1 秒无新 D3D11 NV12 采集纹理触发的 `RestoreDefault` 回退，保持零拷贝 `AMD AMF (H.265)` 编码器持续工作。
@@ -38,19 +38,17 @@
    - 补齐 `PrefersAdmissionFrameRate() = true` 并在 `SetInputFrameRate` 施加 `≥30 fps` 桌面下限，防止静止 1 fps 把 AMF 编码帧率压至 1 fps 引发滚动首秒爆码率。
    - 新增 `ApplyHevcScreenQp`：在初始化及每次动态调码率（`SetTargetBitrate`）时按实际码率像素密度自动切换 `MAX_QP_I / MAX_QP_P`（高密度 `32/35`、中密度 `34/40`、低密度 `36/45`），既保持高画质静态锐利，又防止中/低画质下固定 QP 顶穿目标码率。
 4. **下调高分辨率码率上限 & 禁止画面质量降分辨率**（`media/resolution_adapter/video_bitrate.cpp`）
-   - 将 60fps 桌面面积码率模型调整为线性包络（`1080p=12M / 2K≈21.3M / 2880×1800=30M / 4K=48M`，推荐值 `9.6M / 17.1M / 24M / 38.4M`），并锁定 `MaxPixels` 始终返回完整原生分辨率。
+   - 将 60fps 桌面基准码率上限调整为 **`720p=6M / 1080p=12M / 2K=24M / 4K=48M`**（推荐值 `4.8M / 9.6M / 19.2M / 38.4M`），并锁定 `MaxPixels` 始终返回完整原生分辨率。
 5. **纯「画面质量」控码率 & 封堵逐级降分辨率**（`media/resolution_adapter/resolution_adapter.cpp`）
-   - 适配 CrossDesk `v1.7.13+` 移除「画面偏好」并强制 `Balanced` 的改动：由「画面质量」直接按 **`高 1.00x / 中 0.55x / 低 0.30x`** 缩放 `MaxMediaBitrate` 与 `FrameRateForBudget` 基准码率。
+   - 适配 CrossDesk `v1.7.13+` 移除「画面偏好」并强制 `Balanced` 的改动：由「画面质量」直接按 **`高 1.00x / 中 0.55x / 低 0.30x`** 缩放 `MaxMediaBitrate`、`ScreenMotionBudget` 与 `GetBitrateLimits`。
    - 锁定 `GetStartupResolution`、`GetResolution` 保持原生分辨率，并让 `GetNextLowerResolution` 在 `ScreenContent` 下直接返回 `{-1, -1}`，阻止编码耗时或带宽波动触发逐级降分辨。
 6. **封堵冷启动低分辨率封顶**（`transport/desktop_startup.h`）
-   - 禁用 `DesktopStartup::InitialLimit` 与 `DesktopStartup::StepDown` 在 300 kbps 冷启动、中继路径或高 RTT 下强行压至 `270p/360p/540p` 的逻辑。
-7. **禁用 IDR 字节预算降分辨率**（`transport/ice_transport_controller.cpp`）
-   - 将 `UsesKeyframeSizeBudget` 固定返回 `false`，避免 2K/4K 静态文字关键帧超出单帧字节预算后被强制缩小分辨率重编。
+   - 禁用 `DesktopStartup::InitialPixelLimit` 与 `DesktopStartup::StepDown` 在 300 kbps 冷启动、中继路径或高 RTT 下强行压至 `270p/360p/540p` 的逻辑。
+7. **禁用 Balanced 桌面自适应降分辨率**（`transport/ice_transport_controller.cpp`）
+   - 将 `AdaptsDesktopResolution` 固定返回 `false`，避免刷新、冷启动或超限 IDR 路径缩小桌面原生分辨率。
 8. **封顶 Windows AMF / WMF 静止 PTS 跳变**（`media/video/encode/encoder_input_timing.h`）
    - 将 `EncoderSampleClock::Next()` 相邻帧 PTS 跳变上限封顶为 `167 ms`（输出帧保留原始 `CapturedTimestamp()`），防止桌面静置数秒后排空硬件 VBV 桶导致滚动首秒突发冲高。
-9. **补齐 Windows NVIDIA NVENC AV1 桌面防突发保护**（`media/video/encode/nvcodec/nvidia_video_encoder.cpp`）
-   - 将上游已用于 NVENC H.264/H.265 的桌面 VBV（`ConfigureDesktopBuffer`）、`PrefersAdmissionFrameRate()` 与输入帧率更新扩展到 NVENC AV1 桌面模式，同时保持 `0..51` `maxQP` 仍仅作用于 H.264/H.265。
-10. **抑制 macOS VideoToolbox 滚屏码率冲高并消除起动模糊**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
+9. **抑制 macOS VideoToolbox 滚屏码率冲高并消除起动模糊**（`media/video/encode/video_toolbox/video_toolbox_encoder.mm`）
     - 对 Apple Silicon HEVC 桌面流从第 0 帧起全程启用 `kVTEncodeFrameOptionKey_BaseFrameQP` 解耦 R-Q 闭环（不开启会注入静止填充字节的严格 `ConstantBitRate`）：为每帧记录实际编码 QP 并在回调中无锁回传 `(completed_qp, completed_bytes)`，直接按 HEVC 量化规律估算均衡 `base_qp_`（消除在途异步帧重复计数与 IDR 干扰），漏桶仅施加有界比例泄压惩罚（最高 `+3.5 QP`，绝不把起动瞬间砸到 QP 47–51），配合动态活跃帧率跟踪与快速比例回落，兼顾防滚屏爆码率与起动即清晰（静态 `floor = 28~32`）。
     - 引入独立单调编码时间轴，将传给 `VTCompressionSessionEncodeFrame` 的静止 PTS 间隔封顶为 `167 ms` 并显式传入帧时长，同时在 `FrameCallbackContext` 中保留真实 `captured_timestamp` 写回输出帧。
     - 为 `SetInputFrameRate` 增加 `≥30 fps` 下限（对齐 NVENC），并在 `v1.7.13-1` 的 `Balanced` 模式下恢复 `limit_desktop_refresh_`。
@@ -116,11 +114,11 @@ CrossDesk `v1.7.13-1` 起已移除「画面偏好」选项，仅保留「画面�
 
 在 `60fps` 下各档位对应的码率上限与 AMD AMF HEVC 动态 `MAX_QP_I / P` 如下（调为 `30fps` 时码率自动减半）：
 
-| 画面质量 | 码率倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 2880×1800 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **高 (High)** | `1.00x` | `5.3 Mbps` | `12.0 Mbps` | `21.3 Mbps` | `30.0 Mbps` | `48.0 Mbps` | `32 / 35` |
-| **中 (Medium)** | `0.55x` | `2.9 Mbps` | `6.6 Mbps` | `11.7 Mbps` | `16.5 Mbps` | `26.4 Mbps` | `34 / 40` |
-| **低 (Low)** | `0.30x` | `1.6 Mbps` | `3.6 Mbps` | `6.4 Mbps` | `9.0 Mbps` | `14.4 Mbps` | `36 / 45` |
+| 画面质量 | 码率倍率 | 720p 上限 | 1080p 上限 | 2K 上限 | 4K 上限 | AMF HEVC `MAX_QP_I / P` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **高 (High)** | `1.00x` | `6.0 Mbps` | `12.0 Mbps` | `24.0 Mbps` | `48.0 Mbps` | `32 / 35` |
+| **中 (Medium)** | `0.55x` | `3.3 Mbps` | `6.6 Mbps` | `13.2 Mbps` | `26.4 Mbps` | `34 / 40` |
+| **低 (Low)** | `0.30x` | `1.8 Mbps` | `3.6 Mbps` | `7.2 Mbps` | `14.4 Mbps` | `36 / 45` |
 
 ---
 
