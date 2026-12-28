@@ -75,7 +75,7 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
 
     # 1. Add optional has_dirty_rects parameter to OnNewCVPixelBuffer declaration.
     decl_pattern = (
-        r"(?P<indent>[ \t]*)void OnNewCVPixelBuffer\(SCStream\* source, CVPixelBufferRef pixelBuffer\);"
+        r"(?P<indent>[ \t]*)void OnNewCVPixelBuffer\(SCStream\* source, CVPixelBufferRef pixelBuffer, uint64_t display_time\);"
     )
     decl_match = re.search(decl_pattern, text)
     if not decl_match:
@@ -85,7 +85,7 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         text,
         decl_pattern,
         f"{decl_indent}void OnNewCVPixelBuffer(SCStream* source, CVPixelBufferRef pixelBuffer,\n"
-        f"{decl_indent}                        bool has_dirty_rects = true);",
+        f"{decl_indent}                        uint64_t display_time, bool has_dirty_rects = true);",
         description="add has_dirty_rects parameter to OnNewCVPixelBuffer declaration",
         path=path,
     )
@@ -94,13 +94,14 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
     #    once the first frame has been received (CheckCaptureHealth maintains 1 fps keepalive).
     def_pattern = (
         r"void ScreenCapturerSckImpl::OnNewCVPixelBuffer\(SCStream\* source,\n"
-        r"[ \t]*CVPixelBufferRef pixelBuffer\) \{"
+        r"[ \t]*CVPixelBufferRef pixelBuffer, uint64_t display_time\) \{"
     )
     updated = replace_exact_once(
         updated,
         def_pattern,
         "void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,\n"
         "                                              CVPixelBufferRef pixelBuffer,\n"
+        "                                              uint64_t display_time,\n"
         "                                              bool has_dirty_rects) {",
         description="add has_dirty_rects parameter to OnNewCVPixelBuffer definition",
         path=path,
@@ -138,7 +139,8 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
     # 3. Parse SCStreamFrameInfoDirtyRects entries via CGRectMakeWithDictionaryRepresentation / NSValue
     #    and check !CGRectIsEmpty(rect) (catches both empty [] and [CGRectZero]), with 10s diagnostic log.
     call_pattern = (
-        r"(?P<indent>[ \t]*)_capturer->OnNewCVPixelBuffer\(stream, CMSampleBufferGetImageBuffer\(sampleBuffer\)\);"
+        r"(?P<indent>[ \t]*)_capturer->OnNewCVPixelBuffer\(stream, CMSampleBufferGetImageBuffer\(sampleBuffer\),\n"
+        r"[ \t]*display_time\.unsignedLongLongValue\);"
     )
     call_match = re.search(call_pattern, updated)
     if not call_match:
@@ -192,6 +194,7 @@ def patch_sck_capturer(crossdesk_dir: Path) -> Path:
         f"{c_indent}  }}\n"
         f"{c_indent}}}\n"
         f"{c_indent}_capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer),\n"
+        f"{c_indent}                              display_time.unsignedLongLongValue,\n"
         f"{c_indent}                              has_dirty_rects);"
     )
     updated = replace_exact_once(

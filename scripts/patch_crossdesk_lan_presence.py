@@ -952,17 +952,21 @@ def patch_gui_application_cpp(crossdesk_dir: Path) -> Path:
 
     # 2. Sync LAN presence monitor targets and use live LAN presence in SyncMainWindow.
     sync_block_pattern = (
-        r"(?P<indent>[ \t]*)const auto is_connected = \[this\]\(const std::string& id\) \{\n"
+        r"(?P<indent>[ \t]*)const auto card_state = \[this\]\(const std::string& id\) \{\n"
         r"[ \t]*const auto props = FindRemoteSession\(id\);\n"
-        r"[ \t]*return props && props->connection_status_ == MiniRtcConnectionConnected &&\n"
+        r"[ \t]*const bool connected = props && props->connection_status_ == MiniRtcConnectionConnected &&\n"
         r"[ \t]*!props->closing_;\n"
+        r"[ \t]*return std::array<bool, 3>\{connected, connected && props->FilesOnly\(\),\n"
+        r"[ \t]*props && !props->closing_ && props->view_only_\};\n"
         r"[ \t]*\};"
     )
     sync_block_replacement = (
-        "  const auto is_connected = [this](const std::string& id) {\n"
+        "  const auto card_state = [this](const std::string& id) {\n"
         "    const auto props = FindRemoteSession(id);\n"
-        "    return props && props->connection_status_ == MiniRtcConnectionConnected &&\n"
-        "           !props->closing_;\n"
+        "    const bool connected = props && props->connection_status_ == MiniRtcConnectionConnected &&\n"
+        "                           !props->closing_;\n"
+        "    return std::array<bool, 3>{connected, connected && props->FilesOnly(),\n"
+        "                               props && !props->closing_ && props->view_only_};\n"
         "  };\n"
         "  if (!unattended_host_ && !stopping_) {\n"
         "    const bool main_visible =\n"
@@ -995,7 +999,7 @@ def patch_gui_application_cpp(crossdesk_dir: Path) -> Path:
         "                  recent.lan.address,\n"
         "                  recent.lan.port,\n"
         "                  recent.lan.fingerprint,\n"
-        "                  is_connected(recent.remote_id),\n"
+        "                  card_state(recent.remote_id)[0],\n"
         "              });\n"
         "            }\n"
         "          }\n"
@@ -1016,7 +1020,7 @@ def patch_gui_application_cpp(crossdesk_dir: Path) -> Path:
         "                    host,\n"
         "                    port,\n"
         "                    std::move(fingerprint),\n"
-        "                    is_connected(wall_id),\n"
+        "                    card_state(wall_id)[0],\n"
         "                });\n"
         "              } catch (const std::exception&) {\n"
         "              }\n"
@@ -1045,12 +1049,14 @@ def patch_gui_application_cpp(crossdesk_dir: Path) -> Path:
         updated,
         r"(?P<indent>[ \t]*)signature_builder << group_labels\[connection\.remote_id\] << '\\0'\n"
         r"[ \t]*<< device_presence_cache_\.IsOnline\(connection\.remote_id\)\n"
-        r"[ \t]*<< '\\0' << is_connected\(connection\.remote_id\)\n"
-        r"[ \t]*<< '\\n';",
+        r"[ \t]*<< '\\0';\n"
+        r"[ \t]*for \(const bool flag : card_state\(connection\.remote_id\)\) signature_builder << flag;\n"
+        r"[ \t]*signature_builder << '\\n';",
         "    signature_builder << group_labels[connection.remote_id] << '\\0'\n"
         "                      << is_recent_online(connection)\n"
-        "                      << '\\0' << is_connected(connection.remote_id)\n"
-        "                      << '\\n';",
+        "                      << '\\0';\n"
+        "    for (const bool flag : card_state(connection.remote_id)) signature_builder << flag;\n"
+        "    signature_builder << '\\n';",
         description="include live LAN online state in recent_model_signature",
         path=path,
     )
@@ -1143,13 +1149,15 @@ def patch_main_window_slint(crossdesk_dir: Path) -> Path:
         path=path,
     )
 
-    # 2. Keep LAN tag on the badge while clearly showing online/offline state.
+    # 2. Keep LAN tag on the badge while preserving files-only label and showing online/offline state.
     updated = replace_exact_once(
         updated,
-        r'^(?P<indent>[ \t]*)text: connection\.lan \? "LAN" : connection-card\.available \? UiStrings\.online : UiStrings\.offline;$',
-        '                                        text: connection.lan\n'
-        '                                            ? ("LAN · " + (connection-card.available ? UiStrings.online : UiStrings.offline))\n'
-        '                                            : connection-card.available ? UiStrings.online : UiStrings.offline;',
+        r'^(?P<indent>[ \t]*)text: connection\.files-only \? GalleryStrings\.texts\[370\] : connection\.lan \? "LAN" : connection-card\.available \? UiStrings\.online : UiStrings\.offline;$',
+        '                                        text: connection.files-only\n'
+        '                                            ? GalleryStrings.texts[370]\n'
+        '                                            : connection.lan\n'
+        '                                                ? ("LAN · " + (connection-card.available ? UiStrings.online : UiStrings.offline))\n'
+        '                                                : connection-card.available ? UiStrings.online : UiStrings.offline;',
         description="display LAN online/offline label on recent connection card badge",
         path=path,
     )
