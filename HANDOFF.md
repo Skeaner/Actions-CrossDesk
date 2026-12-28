@@ -25,7 +25,7 @@
 
 | 组件 | 仓库 | 默认基线 / 版本 |
 | :--- | :--- | :--- |
-| **CrossDesk** | `kunkundi/crossdesk` | `ec1f7d559ed51832c6ec81bde658160ebfc0742c`（对应 `v1.7.14-20261228`） |
+| **CrossDesk** | `kunkundi/crossdesk` | `dce3da1202d1b7a7cd68019a5dc8374b789489c8`（对应 `v1.7.14-1-20261228`） |
 | **MiniRTC** | `kunkundi/minirtc` | `6b7ea04c2f2de679970b514b7fea739253d271d6`（子模块锁定） |
 | **AMD AMF SDK** | `GPUOpen-LibrariesAndSDKs/AMF` | `ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a`（`v1.4.35`） |
 | **CUDA（Win）** | Xmake 官方包 | `12.6.3` |

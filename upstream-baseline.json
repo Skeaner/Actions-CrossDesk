@@ -1,6 +1,6 @@
 {
-  "upstream_tag": "v1.7.14-20261228",
-  "crossdesk_ref": "ec1f7d559ed51832c6ec81bde658160ebfc0742c",
+  "upstream_tag": "v1.7.14-1-20261228",
+  "crossdesk_ref": "dce3da1202d1b7a7cd68019a5dc8374b789489c8",
   "minirtc_ref": "6b7ea04c2f2de679970b514b7fea739253d271d6",
-  "release_tag": "v1.7.14-20261228-amf-fix"
+  "release_tag": "v1.7.14-1-20261228-amf-fix"
 }
