@@ -25,8 +25,8 @@
 
 | 组件 | 仓库 | 默认基线 / 版本 |
 | :--- | :--- | :--- |
-| **CrossDesk** | `kunkundi/crossdesk` | `0fb3dc99f1ac5d9f665a0e192d2375912cec385a`（对应 `v1.7.13-4-20261221`） |
-| **MiniRTC** | `kunkundi/minirtc` | `c21198257bff6e130f572de8a326f3860ba0b75c`（子模块锁定） |
+| **CrossDesk** | `kunkundi/crossdesk` | `ec1f7d559ed51832c6ec81bde658160ebfc0742c`（对应 `v1.7.14-20261228`） |
+| **MiniRTC** | `kunkundi/minirtc` | `6b7ea04c2f2de679970b514b7fea739253d271d6`（子模块锁定） |
 | **AMD AMF SDK** | `GPUOpen-LibrariesAndSDKs/AMF` | `ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a`（`v1.4.35`） |
 | **CUDA（Win）** | Xmake 官方包 | `12.6.3` |
 | **Xmake** | `xmake-io/github-action-setup-xmake` | `3.1.1` |
